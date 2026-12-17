@@ -1,0 +1,212 @@
+"""plugin: settings, the three commands as background tasks, the per-view guard and the failure paths."""
+
+from __future__ import annotations
+
+import binaryninja as bn
+import pytest
+
+from vtable_hunter import bn_adapter as adapter
+from vtable_hunter import plugin
+from vtable_hunter.core.model import KEPT_OURS
+
+from bnviews import view_from_scenario
+from vtfixtures import msvc_pair
+
+
+@pytest.fixture(autouse=True)
+def _fresh_plugin_state():
+    plugin._RUNNING.clear()
+    plugin._REGISTERED = False
+    plugin._register_settings()
+    yield
+    plugin._RUNNING.clear()
+
+
+def _key(name: str) -> str:
+    return f"vtable_hunter.{name}"
+
+
+def test_options_from_settings_and_defaults():
+    options = plugin.Options.from_settings()
+    assert options == plugin.Options()
+    settings = bn.Settings()
+    settings.set_integer(_key("minConfidence"), 250)
+    settings.set_integer(_key("minSlots"), -4)
+    settings.set_integer(_key("maxTables"), "lots")  # type: ignore[arg-type]
+    settings.set_bool(_key("scanWritable"), True)
+    settings.set_bool(_key("showReport"), False)
+    options = plugin.Options.from_settings()
+    assert (options.min_confidence, options.min_slots, options.max_tables) == (100, 1, 100_000)
+    assert options.scan_writable and not options.show_report
+    assert options.apply_options() == adapter.ApplyOptions()
+    bn.Settings.reset()
+    assert plugin.Options.from_settings() == plugin.Options()  # nothing registered: defaults
+
+
+def test_options_survive_a_broken_settings_api(monkeypatch):
+    monkeypatch.setattr(bn.Settings, "get_integer", lambda self, key, resource=None: 1 / 0)
+    assert plugin.Options.from_settings().min_confidence == 60
+
+
+def test_settings_registration_warns_when_refused(monkeypatch):
+    bn.Settings.reset()
+    monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, properties: False)
+    plugin._register_settings()
+    assert sum("could not be registered" in t for _l, t, _g in bn.LOG) == len(plugin.SETTINGS)
+
+
+def test_preview_changes_nothing():
+    sc, w = msvc_pair()
+    view = view_from_scenario(sc, filename="C:/samples/app.exe")
+    task = plugin.find_preview(view)
+    assert task.completed and view.mutations == [] and view.undo_groups == 0
+    _view, title, contents, plaintext = bn.REPORTS[-1]
+    assert title == "VTable Hunter: app.exe (preview)" and "Preview: nothing was changed" in contents
+    assert f"| `{w['base']:#x}` |" in contents and "| apply |" in contents
+    assert task.result.table_at(w["base"]) is not None and "Preview" in plaintext
+    assert any("preview, nothing changed" in t for _l, t, _g in bn.LOG)
+
+
+def test_apply_types_tables_and_reports():
+    sc, w = msvc_pair()
+    view = view_from_scenario(sc)
+    task = plugin.find_apply(view)
+    assert task.completed and task.summary.tables == 2 and view.undo_groups == 1
+    assert "## Changes" in bn.REPORTS[-1][2] and "| Tables typed | 2 |" in bn.REPORTS[-1][2]
+    again = plugin.find_apply(view)
+    assert again.completed and {p.status for p in again.result.tables} == {KEPT_OURS}
+    assert any("nothing to type" in t for _l, t, _g in bn.LOG)
+
+
+def test_apply_without_report_notifies_in_the_ui():
+    sc, _w = msvc_pair()
+    bn.Settings().set_bool(_key("showReport"), False)
+    bn.STATE["ui"] = True
+    view = view_from_scenario(sc)
+    task = plugin.find_apply(view)
+    assert task.completed and bn.REPORTS == [] and "Typed 2 virtual tables" in bn.MESSAGES[-1][1]
+    task = plugin.find_apply(view)
+    assert "No table in" in bn.MESSAGES[-1][1]
+
+
+def test_headless_runs_show_no_message_boxes():
+    sc, _w = msvc_pair()
+    bn.Settings().set_bool(_key("showReport"), False)
+    plugin.find_apply(view_from_scenario(sc))
+    plugin.find_preview(bn.BinaryView(b"\0" * 32))
+    assert bn.MESSAGES == [] and any("Typed 2 virtual tables" in t for _l, t, _g in bn.LOG)
+
+
+def test_type_here():
+    sc, w = msvc_pair()
+    view = view_from_scenario(sc)
+    task = plugin.type_here(view, w["derived"])
+    assert task.completed and task.summary.tables == 1 and bn.REPORTS[-1][1].endswith(f"{w['derived']:#x}")
+    kept = plugin.type_here(view, w["derived"])
+    assert kept.completed and kept.summary is None and any("is kept" in t for _l, t, _g in bn.LOG)
+    nothing = plugin.type_here(view, w["base"] - 8)
+    assert not nothing.completed and any("No virtual table starts" in t for _l, t, _g in bn.LOG)
+    bn.Settings().set_bool(_key("showReport"), False)
+    quiet = plugin.type_here(view_from_scenario(sc), w["base"])
+    assert quiet.completed and any("Typed the table at" in t for _l, t, _g in bn.LOG)
+    with pytest.raises(ValueError):
+        plugin.type_here(view, None)  # type: ignore[arg-type]
+
+
+def test_type_here_without_a_table(monkeypatch):
+    sc, w = msvc_pair()
+    view = view_from_scenario(sc)
+    empty = adapter.hunt_view(view)
+    monkeypatch.setattr(adapter, "hunt_view", lambda *a, **k: type(empty)())
+    task = plugin.type_here(view, w["base"])
+    assert not task.completed and any("No virtual table starts" in t for _l, t, _g in bn.LOG)
+
+
+def test_one_task_per_view():
+    view = bn.BinaryView(b"\0" * 32)
+    plugin._RUNNING.add(plugin._view_key(view))
+    assert plugin.find_preview(view) is None
+    assert any("already running" in t for _l, t, _g in bn.LOG)
+    plugin._RUNNING.clear()
+
+    class Anonymous:
+        file = None
+
+    assert plugin._view_key(Anonymous())[0] == "object" and plugin._file_name(Anonymous()) == "view"
+
+
+def test_a_failing_start_releases_the_guard(monkeypatch):
+    view = bn.BinaryView(b"\0" * 32)
+    monkeypatch.setattr(bn.BackgroundTaskThread, "start", lambda self: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        plugin.find_preview(view)
+    assert not plugin._RUNNING
+
+
+def test_failures_are_logged_and_reported(monkeypatch):
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc)
+    bn.STATE["ui"] = True
+    monkeypatch.setattr(adapter, "hunt_view", lambda *a, **k: 1 / 0)
+    task = plugin.find_apply(view)
+    assert not task.completed and not plugin._RUNNING
+    assert any("HuntTask failed" in t for level, t, _g in bn.LOG if level == "error")
+    assert "nothing was changed" in bn.MESSAGES[-1][1]
+    wrapped = plugin._safe(lambda bv: 1 / 0)
+    assert wrapped(view) is None and "division by zero" in bn.MESSAGES[-1][1]
+    assert plugin._safe_check(lambda bv: 1 / 0)(view) is False
+
+
+def test_cancelling_the_search_or_the_apply():
+    sc, _w = msvc_pair()
+    bn.BackgroundTaskThread.cancel_after = 2
+    task = plugin.find_apply(view_from_scenario(sc))
+    assert not task.completed and any("cancelled; nothing was changed" in t for _l, t, _g in bn.LOG)
+    bn.BackgroundTaskThread.cancel_after = None
+    view = view_from_scenario(sc)
+    task = plugin.HuntTask(view, "apply")
+    original = adapter.apply_plan
+
+    def cancelled_apply(bv, result, options, **kwargs):
+        return original(bv, result, options, cancelled=lambda: True)
+
+    adapter.apply_plan, saved = cancelled_apply, adapter.apply_plan
+    try:
+        plugin._launch(view, task)
+    finally:
+        adapter.apply_plan = saved
+    assert not task.completed and task.summary.cancelled and view.user_types == {}
+    assert any("every change of this run was reverted" in t for _l, t, _g in bn.LOG)
+    here = plugin.HereTask(view, _w["base"])
+    adapter.apply_plan = cancelled_apply
+    try:
+        plugin._launch(view, here)
+    finally:
+        adapter.apply_plan = saved
+    assert not here.completed
+
+
+def test_task_modes_are_checked():
+    with pytest.raises(ValueError):
+        plugin.HuntTask(bn.BinaryView(b""), "everything")
+
+
+def test_commands_and_checks():
+    assert [c[1] for c in plugin.COMMANDS] == ["Find VTables (Preview)", "Find and Apply VTables", "Type VTable Here"]
+    assert plugin._has_view(object()) and not plugin._has_view(None)
+    assert plugin._has_address(object(), 4) and not plugin._has_address(object(), True)
+    plugin.register()
+    plugin.register()
+    assert len(bn.PluginCommand.registered) == 3
+
+
+def test_a_settings_failure_does_not_lose_the_commands(monkeypatch):
+    def refuse(self, group, title):
+        raise RuntimeError("schema rejected")
+
+    bn.Settings.reset()
+    monkeypatch.setattr(bn.Settings, "register_group", refuse)
+    plugin.register()
+    assert len(bn.PluginCommand.registered) == 3 and plugin._REGISTERED
+    assert any("settings could not be registered (schema rejected)" in t for level, t, _g in bn.LOG if level == "warn")
+    assert plugin.Options.from_settings() == plugin.Options()  # the defaults are used
