@@ -31,8 +31,9 @@ from .memory import DEFAULT_WINDOW, MemoryImage
 from .model import (CODE, ITANIUM, MAX_VPTR_OFFSET, Anchor, ItaniumHeader, PackedSlots, RefInfo, Run, ScanRange,
                     Slot, TABLE_KINDS, Table)
 
-__all__ = ["MAX_HEADER_OFFSET", "MAX_RUN_SLOTS", "MAX_TABLE_SLOTS", "MAX_TOTAL_SLOTS", "explicit_run", "find_runs", "itanium_header",
-           "msvc_locator", "ref_queries", "split_runs", "subtract_ranges"]
+__all__ = ["EXCLUDED_SECTIONS", "GOT_SECTIONS", "MAX_HEADER_OFFSET", "MAX_RUN_SLOTS", "MAX_TABLE_SLOTS",
+           "MAX_TOTAL_SLOTS", "excluded_section", "explicit_run", "find_runs", "got_section", "itanium_header",
+           "msvc_locator", "ref_queries", "relro_section", "split_runs", "subtract_ranges"]
 
 #: Largest ``|offset_to_top|`` accepted in an Itanium header.
 MAX_HEADER_OFFSET = MAX_VPTR_OFFSET
@@ -44,6 +45,46 @@ MAX_RUN_SLOTS = 1 << 16
 MAX_TABLE_SLOTS = 1 << 21
 #: Most notes about clipped runs or tables (the rest are counted in one note).
 _MAX_CLIP_NOTES = 200
+#: Slots examined or made into table slots by ``split_runs`` between two cancellation checks.
+_SPLIT_POLL = 4096
+#: Sections that hold code, import pointers, initializer lists or metadata, never virtual tables.
+EXCLUDED_SECTIONS = (
+    ".text", "__text", ".plt", ".plt.got", ".plt.sec", "__stubs", "__stub_helper", ".init", ".fini", ".got",
+    ".got.plt", "__got", "__la_symbol_ptr", "__nl_symbol_ptr", "__auth_got", "__auth_ptr", ".idata", ".edata",
+    ".pdata", ".xdata", ".reloc", ".tls", ".tdata", ".tbss", ".bss", "__bss", "__common", ".eh_frame", ".eh_frame_hdr",
+    ".gcc_except_table", ".dynsym", ".dynstr", ".dynamic", ".rela.dyn", ".rela.plt", ".rel.dyn", ".rel.plt",
+    ".gnu.hash", ".hash", ".symtab", ".strtab", ".shstrtab", ".init_array", ".fini_array", ".preinit_array", ".ctors",
+    ".dtors", "__mod_init_func", "__mod_term_func", "__init_offsets", ".interp", ".note", ".comment", ".debug",
+    "extern", ".extern", ".synthetic_builtins", ".crt")
+_EXCLUDED_PREFIXES = (".debug", ".note", ".rela", ".rel.", ".gnu.version", ".gnu_debug", ".comment")
+#: Sections of import pointers (GOT, Mach-O symbol pointers).
+GOT_SECTIONS = (".got", ".got.plt", "__got", "__auth_got", "__nl_symbol_ptr", "__la_symbol_ptr")
+
+
+def _tail(lowered: str) -> str:
+    """The section part of a Mach-O ``__SEGMENT.__section`` name (the name itself otherwise)."""
+    return lowered.rsplit(".", 1)[-1] if lowered.startswith("__") and "." in lowered else lowered
+
+
+def excluded_section(name: str) -> bool:
+    """A section that never holds virtual tables (code, imports, initializer arrays, metadata), by its name."""
+    lowered = name.lower()
+    return lowered in EXCLUDED_SECTIONS or _tail(lowered) in EXCLUDED_SECTIONS or \
+        lowered.startswith(_EXCLUDED_PREFIXES)
+
+
+def relro_section(name: str) -> bool:
+    """``.data.rel.ro*``, Mach-O ``__const`` / ``__auth_const``: read-only after relocation."""
+    lowered = name.lower()
+    return lowered.startswith(".data.rel.ro") or _tail(lowered) in ("__const", "__auth_const")
+
+
+def got_section(name: str) -> bool:
+    """A section of import pointers (GOT, Mach-O symbol pointers), by its name."""
+    lowered = name.lower()
+    return lowered in GOT_SECTIONS or _tail(lowered) in GOT_SECTIONS
+
+
 _CODE_INDEX = TABLE_KINDS.index(CODE)
 
 
@@ -320,7 +361,8 @@ def split_runs(runs: Iterable[Run], refs: Mapping[int, RefInfo], anchors: Mappin
     table address (an Itanium anchor's address point) to its anchor.  A table
     longer than ``max_slots`` keeps its first ``max_slots`` slots, with a note;
     the tables hold at most ``max_total_slots`` slots together (a note says
-    where the search stopped).
+    where the search stopped).  ``should_cancel`` is polled every 64 runs
+    and every ``_SPLIT_POLL`` slots examined or made into table slots.
     """
     if max_tables < 1:
         raise ValueError("max_tables is at least 1")
@@ -329,16 +371,31 @@ def split_runs(runs: Iterable[Run], refs: Mapping[int, RefInfo], anchors: Mappin
     tables: List[Table] = []
     clipped = 0
     made = 0
+    work = 0
     empty = RefInfo()
-    for count, run in enumerate(runs):
-        if should_cancel is not None and not count % 64 and should_cancel():
+    run_list = runs if isinstance(runs, list) else list(runs)
+
+    def poll() -> None:
+        if should_cancel is not None and should_cancel():
             raise AnalysisCancelled("cancelled")
+
+    def more_after(position: int) -> bool:
+        """A run with slots follows ``position`` (so a table cap leaves something out)."""
+        return any(len(run_list[later].slots) for later in range(position + 1, len(run_list)))
+
+    for count, run in enumerate(run_list):
+        if not count % 64:
+            poll()
         length = len(run.slots)
         if not length:
             continue
         size = (run.end - run.start) // length
         cuts: List[Tuple[int, str]] = [(0, "run start")]
         for index in range(1, length):  # the slots are contiguous: their addresses need no Slot objects
+            work += 1
+            if work >= _SPLIT_POLL:
+                work = 0
+                poll()
             address = run.start + index * size
             info = refs.get(address)
             if address in anchors:
@@ -361,7 +418,14 @@ def split_runs(runs: Iterable[Run], refs: Mapping[int, RefInfo], anchors: Mappin
                     notes.append(f"stopped after {len(tables)} candidate tables with {made} slots (the memory budget "
                                  "of one search)")
                 return tables
-            slots = run.slots[index:stop]
+            slots: List[Slot] = []
+            for part in range(index, stop, _SPLIT_POLL):  # Slot objects are made in polled steps
+                end = min(stop, part + _SPLIT_POLL)
+                slots.extend(run.slots[part:end])
+                work += end - part
+                if work >= _SPLIT_POLL:
+                    work %= _SPLIT_POLL
+                    poll()
             made += stop - index
             info = refs.get(address, empty)
             header = run.header if index == 0 else None
@@ -370,7 +434,8 @@ def split_runs(runs: Iterable[Run], refs: Mapping[int, RefInfo], anchors: Mappin
             tables.append(Table(address, address + (stop - index) * size, tuple(slots), run.section, run.kind,
                                 header, anchors.get(address), info, reason, run.locator if index == 0 else 0))
             if len(tables) >= max_tables:
-                if notes is not None:
+                # a note only when the cap leaves a table out: another cut of this run, or another run
+                if notes is not None and (number + 1 < len(cuts) or more_after(count)):
                     notes.append(f"stopped after {max_tables} candidate tables (Maximum tables)")
                 return tables
     if notes is not None and clipped > _MAX_CLIP_NOTES:

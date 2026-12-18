@@ -26,6 +26,21 @@ def test_store_kinds_count_once_the_strongest():
     assert "in 2 functions" in evidence[0] and confidence == 65
 
 
+def test_store_evidence_counts_the_functions_of_its_own_kind():
+    table = make(kind=RAW)
+    param = VptrStore(0x2000, 0x2004, 0, 0, 0, 0, 0x100)
+    others = [VptrStore(0x3000, 0x3004, 1, 1000, -1, 0x40, 0x100), VptrStore(0x4000, 0x4004, 1, 1001, -1, 0x40, 0x100)]
+    confidence, evidence = score(table, [param] + others, frozenset())
+    assert confidence == 45 + 20
+    assert evidence[0] == "vptr store at offset 0 of a parameter in 1 function (+45)"
+    _c, evidence = score(table, others, frozenset())
+    assert evidence[0] == "stored by code in 2 functions (+15)"
+    local = VptrStore(0x5000, 0x5004, 0, 1002, -1, 0, 0x100, "local")
+    _c, evidence = score(table, [local, others[0], VptrStore(0x5000, 0x5008, 2, 1002, -1, 0, 0x100, "local")],
+                         frozenset())
+    assert evidence[0] == "vptr store at offset 0 of a local or new object in 1 function (+40)"
+
+
 def test_reference_and_placement_weights():
     refs = RefInfo(((0x10, 0x20), (0x30, 0x40)), (0x500,), (0x500,))
     confidence, evidence = score(make(refs=refs, kind=CONST), [], frozenset())

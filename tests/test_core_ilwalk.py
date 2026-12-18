@@ -60,6 +60,35 @@ def test_inlined_constructors_of_locals_and_calls_with_their_address():
     assert calls[1].offset == 8 and calls[1].base != calls[0].base and calls[1].base_param == -1
 
 
+def test_a_local_passed_first_to_an_unrecorded_call_is_an_object():
+    """``&local`` as the first argument takes the address even when the call itself is not recorded."""
+    this, fp = regs(2)
+    (local,) = regs(1, source_type=bn.VariableSourceType.StackVariableSourceType)
+    found, calls, _t = walker([this]).walk([
+        il(Op.MLIL_SET_VAR, FUNC, 0, dest=local, src=const_ptr(TABLE)),
+        il(Op.MLIL_CALL, FUNC + 4, 1, output=[], dest=var(fp), params=[il(Op.MLIL_ADDRESS_OF, src=local)]),
+    ])
+    assert calls == [] and [(s.offset, s.table, s.base_param, s.base_kind) for s in found] == [
+        (0, TABLE, -1, BASE_LOCAL)]
+    # past max_calls: the third call is not recorded, but its &local argument still counts
+    (other,) = regs(1, source_type=bn.VariableSourceType.StackVariableSourceType)
+    found, calls, _t = walker([this], max_calls=2).walk([
+        il(Op.MLIL_CALL, FUNC, 0, output=[], dest=const_ptr(CTOR), params=[var(this)]),
+        il(Op.MLIL_CALL, FUNC + 4, 1, output=[], dest=const_ptr(CTOR), params=[var(this)]),
+        il(Op.MLIL_SET_VAR, FUNC + 8, 2, dest=other, src=const_ptr(TABLE)),
+        il(Op.MLIL_CALL, FUNC + 12, 3, output=[], dest=const_ptr(CTOR), params=[il(Op.MLIL_ADDRESS_OF, src=other)]),
+    ])
+    assert len(calls) == 2 and [(s.offset, s.table, s.base_param, s.base_kind) for s in found] == [
+        (0, TABLE, -1, BASE_LOCAL)]
+    # a field address as the first argument of an indirect call
+    found, _calls, _t = walker([this]).walk([
+        il(Op.MLIL_SET_VAR_FIELD, FUNC, 0, dest=other, offset=16, src=const_ptr(OTHER_TABLE)),
+        il(Op.MLIL_CALL, FUNC + 4, 1, output=[], dest=var(fp),
+           params=[il(Op.MLIL_ADDRESS_OF_FIELD, src=other, offset=16)]),
+    ])
+    assert [(s.offset, s.table, s.base_kind) for s in found] == [(16, OTHER_TABLE, BASE_LOCAL)]
+
+
 def test_a_register_holding_a_table_is_no_store():
     this, reg = regs(2)
     found, _calls, _t = walker([this]).walk([il(Op.MLIL_SET_VAR, FUNC, 0, dest=reg, src=const_ptr(TABLE))])

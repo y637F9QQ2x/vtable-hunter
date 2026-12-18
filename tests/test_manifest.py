@@ -113,7 +113,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.0"
+    assert version == "1.0.1"
     from vtable_hunter import __version__
 
     assert __version__ == version
@@ -175,6 +175,25 @@ def test_readme_documents_commands_settings_and_test_variables():
     assert 'bv.query_metadata("vtable_hunter.state")' in readme
     for status in ("apply", "fill", "below-threshold", "too-short", "kept-typed", "kept-user", "kept-ours", "shared"):
         assert f"| `{status}` |" in readme, status
+
+
+def test_readme_states_the_class_naming_rule_and_the_caps_of_the_code():
+    """The README's naming rule and caps match the code (an empty ``Class::VTable`` names its class; the virtual
+    base scan and the hierarchy's cycle checks are bounded by the constants named here)."""
+    from vtable_hunter.core import hierarchy, hunt, model
+
+    assert model.MAX_VPTR_OFFSET == 16 << 20  # the "16 MiB" below
+    text = " ".join(_readme().split())
+    # only a structure with members names no class; an empty or unresolved one (from PDB import) is filled
+    assert ("a `Class::VTable` structure with members that you or another analysis applied (often a base "
+            "class's type on a derived table) names no class") in text
+    assert "a `Class::VTable` type that you or another analysis applied" not in text
+    assert "types each `` Class::`vftable' `` with an empty or unresolved `Class::VTable`. Those exact types are " \
+           "filled" in text
+    assert (f"when at most {hunt.MAX_VBASE_WORDS} such offsets, each pointer-aligned and at most 16 MiB, precede "
+            "its offset-to-top word and that word is 0") in text
+    assert f"at most {hunt.MAX_VBASE_SCAN} virtual base and vcall offset words" in text
+    assert f"the hierarchy's cycle checks read at most {hierarchy.MAX_CYCLE_WORK} base entries together" in text
 
 
 def test_readme_sections_and_credits_are_humble(manifest):

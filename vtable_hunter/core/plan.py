@@ -37,12 +37,30 @@ MAX_FUNCTION_NAMES = 200_000
 _TYPE_STATES = (TYPE_ABSENT, TYPE_EMPTY, TYPE_STRUCT, TYPE_OTHER, TYPE_OURS)
 #: Items handled between two cancellation checks.
 _POLL = 256
+#: Units of work (slots planned, base edges scanned, owner steps) between two cancellation checks.
+_WORK_POLL = 4096
 
 TypeState = Callable[[Tuple[str, ...]], str]
 
 
 def _absent(_name: Tuple[str, ...]) -> str:
     return TYPE_ABSENT
+
+
+def _recorded_class(known: Optional[ExistingType]) -> Optional[Tuple[str, ...]]:
+    """Class Foo for a table an earlier run typed ``Foo::VTable*`` itself, else None.
+
+    Only that run's own unchanged type applied at the table's own address
+    counts, and only when the stored state names Foo for that address: a type
+    applied by the user or another analysis (a base class's ``VTable`` type on
+    a derived table is common) or one inherited from a neighbouring data
+    variable names no class.
+    """
+    if known is None or known.state != STATE_OURS or len(known.type_name) < 2 or \
+            not known.type_name[-1].startswith("VTable"):
+        return None
+    name = known.type_name[:-1]
+    return name if known.recorded == name else None
 
 
 def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[str, ...]]], edges: Sequence[Edge],
@@ -61,15 +79,28 @@ def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[st
     ``confirmed``: tables with a vptr store or a symbol (exempt from the
     minimum slot count); ``type_state``: what a named type is in the view;
     ``primary_tables``: tables stored at offset 0 of an object (their vptr
-    offset is known).  ``should_cancel`` is polled every 256 items and
-    :class:`AnalysisCancelled` is raised when it returns true.
+    offset is known).  ``should_cancel`` is polled every 256 items and every
+    4096 units of work (slots planned, base edges scanned while naming
+    functions), and :class:`AnalysisCancelled` is raised when it returns true.
     """
     state_of: TypeState = type_state if type_state is not None else _absent
     plan_notes: List[str] = list(notes)
+    work = 0
 
     def check(count: int) -> None:
         if should_cancel is not None and not count % _POLL and should_cancel():
             raise AnalysisCancelled("cancelled")
+
+    def charge(units: int) -> bool:
+        """Count ``units`` of work; poll ``should_cancel`` each time the total passes a multiple of _WORK_POLL."""
+        nonlocal work
+        before = work
+        work += units
+        if work // _WORK_POLL == before // _WORK_POLL:
+            return False
+        if should_cancel is not None and should_cancel():
+            raise AnalysisCancelled("cancelled")
+        return True
 
     def say(text: str) -> None:
         if progress is not None:
@@ -98,6 +129,8 @@ def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[st
     # ------------------------------------------------------------------ class names
     say("Naming classes")
     proposed: Dict[int, Tuple[Tuple[str, ...], bool]] = {}
+    #: primaries named after the class an earlier run gave them (see _recorded_class); they are named last
+    recorded: Set[int] = set()
     for count, primary in enumerate(sorted(members_of)):
         check(count)
         name: Optional[Tuple[str, ...]] = None
@@ -112,6 +145,10 @@ def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[st
             if known is not None and known.state == STATE_EMPTY and len(known.type_name) >= 2 and \
                     known.type_name[-1] == "VTable":
                 name = known.type_name[:-1]
+            else:
+                name = _recorded_class(known)
+                if name is not None:
+                    recorded.add(primary)
         if name is None:
             name = (f"class_{primary:x}",)
         # one component is left for the VTable type name
@@ -144,13 +181,24 @@ def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[st
 
     class_name: Dict[int, Tuple[str, ...]] = {}
     taken: Set[Tuple[str, ...]] = set()
+
+    def free_name(primary: int, name: Tuple[str, ...]) -> Tuple[str, ...]:
+        """``name``, with an address suffix when it is taken; it is taken from then on."""
+        if name in taken:
+            name = name[:-1] + (sanitize_component(f"{name[-1]}_{primary:x}", address=primary),)
+        taken.add(name)
+        return name
+
     for primary in sorted(members_of):
+        if primary in recorded:
+            continue
         name = proposed[primary][0]
-        if primary not in unplaced:
-            if name in taken:
-                name = name[:-1] + (sanitize_component(f"{name[-1]}_{primary:x}", address=primary),)
-            taken.add(name)
-        class_name[primary] = name
+        class_name[primary] = name if primary in unplaced else free_name(primary, name)
+    # a name an earlier run gave never takes one that a symbol, an empty type or an address gives now: when
+    # it is taken, the table is anonymous again
+    for primary in sorted(recorded):
+        name = proposed[primary][0]
+        class_name[primary] = free_name(primary, (f"class_{primary:x}",) if name in taken else name)
 
     def class_of(address: int) -> Tuple[str, ...]:
         return class_name[primary_of[address][0]]
@@ -253,6 +301,8 @@ def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[st
     plans: List[TablePlan] = []
     for count, table in enumerate(ordered):
         check(count)
+        if charge(len(table.slots)):  # a member name per slot: poll by slots, not only per 256 tables
+            say(f"Planning tables ({count}/{len(ordered)})")
         address = table.address
         confidence, evidence = scores.get(address, (0, ()))
         if address in extra_evidence:
@@ -310,6 +360,7 @@ def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[st
     thumb: Set[int] = set()
     for count, plan in enumerate(plans):
         check(count)
+        charge(len(plan.slots))
         for index, slot in enumerate(plan.slots):
             if slot.kind in (FUNC, CODE):
                 occurrences.setdefault(slot.target, []).append((plan.address, index))
@@ -320,19 +371,61 @@ def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[st
                         if slot.value & 1 and slot.value - 1 == slot.target:
                             thumb.add(slot.target)  # an ARM Thumb pointer: the function is Thumb code
 
+    # The owner walk only asks which base table holds the same function at the same index, so each derived
+    # table's bases are scanned once each (an edge per offset to one base is one base), the step from a
+    # (table, index) is computed once, and a walk that ends within MAX_DEPTH steps is remembered for every
+    # table on its path: the work stays linear in the edges and slots, however the tables share functions.
+    bases_of: Dict[int, List[int]] = {}
+    for derived, items in edges_by_derived.items():
+        unique: Dict[int, None] = {}
+        for edge in items:
+            unique.setdefault(edge.base, None)
+        bases_of[derived] = list(unique)
+    steps: Dict[Tuple[int, int], Optional[int]] = {}
+    #: (table, index) -> (owner, steps to it), for walks that ended because no base holds the function
+    walked: Dict[Tuple[int, int], Tuple[int, int]] = {}
+
+    def step(address: int, index: int, target: int) -> Optional[int]:
+        """The first base of ``address`` (in edge order) that holds ``target`` at ``index``, else None."""
+        key = (address, index)
+        if key not in steps:
+            found: Optional[int] = None
+            bases = bases_of.get(address, ())
+            for base_address in bases:
+                base = by_addr[base_address]
+                if index < len(base.slots):
+                    slot = base.slots[index]
+                    if slot.target == target and slot.kind in (FUNC, CODE):
+                        found = base_address
+                        break
+            charge(len(bases) + 1)
+            steps[key] = found
+        return steps[key]
+
     def owner(address: int, index: int, target: int) -> int:
+        """The base-most table (at most MAX_DEPTH steps up) that holds ``target`` at ``index``."""
+        path: List[int] = []
         current = address
-        for _step in range(MAX_DEPTH):
-            moved = False
-            for edge in edges_by_derived.get(current, ()):
-                base = by_addr[edge.base]
-                if index < len(base.slots) and base.slots[index].target == target and \
-                        base.slots[index].kind in (FUNC, CODE):
-                    current = edge.base
-                    moved = True
-                    break
-            if not moved:
-                break
+        use_memo = True
+        while len(path) < MAX_DEPTH:
+            if use_memo:
+                known_end = walked.get((current, index))
+                if known_end is not None:
+                    end, moves = known_end
+                    if len(path) + moves <= MAX_DEPTH:
+                        for position, table_address in enumerate(path):
+                            walked[(table_address, index)] = (end, len(path) - position + moves)
+                        return end
+                    use_memo = False  # too far for this walk: take the steps one by one
+            charge(1)
+            following = step(current, index, target)
+            if following is None:
+                walked[(current, index)] = (current, 0)
+                for position, table_address in enumerate(path):
+                    walked[(table_address, index)] = (current, len(path) - position)
+                return current
+            path.append(current)
+            current = following
         return current
 
     function_plan: List[FunctionName] = []
@@ -345,7 +438,11 @@ def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[st
         indices = {index for _a, index in found}
         if len(indices) != 1:
             continue
-        owners = {owner(address, index, target) for address, index in found}
+        owners: Set[int] = set()
+        for address, index in found:
+            owners.add(owner(address, index, target))
+            if len(owners) > 1:
+                break  # shared by unrelated tables: not named, the other occurrences need no walk
         if len(owners) != 1:
             continue
         if len(function_plan) >= max_function_names:

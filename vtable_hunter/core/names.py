@@ -31,7 +31,9 @@ _DEFAULT_PREFIXES = ("j_sub_", "sub_", "data_", "fcn_", "func_", "nullsub_", "un
 _HEX = frozenset("0123456789abcdefABCDEF_")
 _PURE = frozenset(("purecall", "cxa_pure_virtual", "cxa_deleted_virtual"))
 _IDENT_START = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$")
-_IDENT = _IDENT_START | frozenset("0123456789")
+#: ASCII digits only: ``str.isdigit`` also accepts other scripts' digits (U+0660, U+FF10) and superscripts.
+_DIGITS = frozenset("0123456789")
+_IDENT = _IDENT_START | _DIGITS
 _OPENERS = "<([{"
 _CLOSERS = ">)]}"
 _MSVC_MARKER = "::`vftable'"
@@ -155,18 +157,16 @@ def _parse_msvc_demangled(text: str) -> Optional[VTableName]:
 
 
 def _source_name(text: str, position: int) -> Optional[Tuple[str, int]]:
-    """An Itanium ``<length><identifier>`` at ``position``."""
+    """An Itanium ``<length><identifier>`` at ``position`` (the length is ASCII digits without a leading zero)."""
     digits = position
-    while digits < len(text) and text[digits].isdigit() and digits - position < 5:
+    while digits < len(text) and text[digits] in _DIGITS and digits - position < 5:
         digits += 1
-    if digits == position or (text[position] == "0"):
+    if digits == position or text[position] == "0":
         return None
-    try:
-        length = int(text[position:digits])
-    except ValueError:
-        return None
+    length = int(text[position:digits])
     name = text[digits:digits + length]
-    if len(name) != length or name[0] not in _IDENT_START or not all(char in _IDENT for char in name):
+    if length < 1 or not name or len(name) != length or name[0] not in _IDENT_START or \
+            not all(char in _IDENT for char in name):
         return None
     return name, digits + length
 

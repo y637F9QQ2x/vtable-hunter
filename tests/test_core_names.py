@@ -53,6 +53,15 @@ def test_not_vtable_symbols(text):
     assert parse_vtable_symbol(text) is None
 
 
+@pytest.mark.parametrize("text", [
+    "_ZTV٠", "_ZTV０", "_ZTVN٠E", "__ZTV٠@GLIBCXX_3.4", "_ZTV١A", "_ZTV१A",
+    "_ZTV１A", "_ZTVN١AE", "_ZTVSt١A", "_ZTV1١A", "_ZTV²AB",
+])
+def test_non_ascii_digits_are_no_length(text):
+    """``str.isdigit`` accepts the digits of other scripts; an Itanium length is ASCII digits only."""
+    assert parse_vtable_symbol(text) is None
+
+
 def test_symbol_parsing_is_bounded_and_typed():
     huge = "vtable for " + "A::" * 5000 + "B"
     assert parse_vtable_symbol(huge) is None  # clipped, then too many components

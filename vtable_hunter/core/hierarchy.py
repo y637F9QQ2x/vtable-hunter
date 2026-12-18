@@ -35,7 +35,9 @@ Edges are consolidated per ``(derived table, offset)`` by strength, then by
 the number of constructors that support them (a destructor that inlines its
 base's destructor often lost its own vptr store as a dead store, so it names
 the base's base), then by support, and added strongest first unless they would close a cycle (checked
-with an iterative, bounded walk), so the result is always acyclic.
+with an iterative, bounded walk), so the result is always acyclic.  All the walks of one inference read
+at most ``MAX_CYCLE_WORK`` base entries together; after that only an edge whose derived class is no
+accepted edge's base (which cannot close a cycle) is added, and a note counts the edges dropped.
 """
 
 from __future__ import annotations
@@ -52,6 +54,13 @@ CALL_EVIDENCE = "constructor/destructor call"
 MAX_DEPTH = 64
 #: Most classes visited by one cycle check.
 MAX_VISITED = 4096
+#: Most base entries one cycle check reads (however the parents mapping is shaped).
+MAX_SCANNED = 16 * MAX_VISITED
+#: Most base entries all cycle checks of one inference read together (a dense, hostile hierarchy cannot make
+#: every edge's check a long one); past it only edges that provably close no cycle are accepted.
+MAX_CYCLE_WORK = 1 << 25
+#: Base entries read by cycle checks between two cancellation checks.
+_WORK_POLL = 1 << 16
 #: Most notes kept (the rest are counted).
 MAX_NOTES = 200
 #: Most different tables one location may hold in a row before it is left unresolved.
@@ -104,25 +113,38 @@ class _Notes:
         return list(self.items)
 
 
-def _reaches(parents: Mapping[int, List[int]], start: int, goal: int) -> Optional[bool]:
-    """Whether ``goal`` is reachable from ``start`` over ``parents`` (``None``: the bounded walk gave up)."""
+def _walk(parents: Mapping[int, Iterable[int]], start: int, goal: int) -> Tuple[Optional[bool], int]:
+    """:func:`_reaches`, and the number of base entries the walk read."""
     frontier = [start]
     visited = {start}
+    scanned = 0
     for _depth in range(MAX_DEPTH):
         following = []
         for node in frontier:
             for parent in parents.get(node, ()):
+                scanned += 1
+                if scanned > MAX_SCANNED:
+                    return None, scanned
                 if parent == goal:
-                    return True
+                    return True, scanned
                 if parent not in visited:
                     visited.add(parent)
                     following.append(parent)
                     if len(visited) > MAX_VISITED:
-                        return None
+                        return None, scanned
         if not following:
-            return False
+            return False, scanned
         frontier = following
-    return None
+    return None, scanned
+
+
+def _reaches(parents: Mapping[int, Iterable[int]], start: int, goal: int) -> Optional[bool]:
+    """Whether ``goal`` is reachable from ``start`` over ``parents`` (``None``: the bounded walk gave up).
+
+    The walk visits at most ``MAX_VISITED`` classes and reads at most
+    ``MAX_SCANNED`` base entries, so repeated entries cannot make it long.
+    """
+    return _walk(parents, start, goal)[0]
 
 
 def _own_tables(sequences: Mapping[Location, List[Tuple[int, int]]], tables: Mapping[int, Table],
@@ -192,6 +214,7 @@ def infer(tables: Mapping[int, Table], stores: Iterable[VptrStore], calls: Itera
     """``(edges, secondary tables -> (primary table, offset), notes)``; see the module documentation.
 
     ``ptrsize`` is the pointer size of the binary (taken from the tables' slots when not given).
+    ``should_cancel`` is polled in every phase, and by base entries read while checking for cycles.
     """
     notes = _Notes()
     size = ptrsize if ptrsize in (4, 8) else _pointer_size(tables)
@@ -310,14 +333,31 @@ def infer(tables: Mapping[int, Table], stores: Iterable[VptrStore], calls: Itera
             notes.add(f"table {key[0]:#x} at +{key[1]:#x}: base {best.base:#x} ({best.evidence}) chosen over "
                       + ", ".join(f"{other:#x}" for other in others[:4]))
 
-    parents: Dict[int, List[int]] = {}
+    # each class's bases once, in the order they were accepted (an edge per offset to one base is one base)
+    parents: Dict[int, Dict[int, None]] = {}
+    bases: Set[int] = set()  # the classes some accepted edge has as its base (only those can close a cycle)
     accepted: List[Edge] = []
+    spent = 0  # base entries read by the cycle checks so far
+    since = 0  # ... since the last cancellation check
+    unchecked = 0
     for count, edge in enumerate(sorted(chosen, key=lambda e: (-e.strength, -e.support, e.derived, e.offset,
                                                                 e.base))):
         _poll(should_cancel, count)
         if edge.derived == edge.base:
             continue
-        cycle = _reaches(parents, edge.base, edge.derived)
+        if spent >= MAX_CYCLE_WORK:
+            if edge.derived in bases:  # a walk would be needed, and the budget is spent: dropped
+                unchecked += 1
+                continue
+            cycle: Optional[bool] = False  # no accepted edge leads to the derived class: no cycle can close
+        else:
+            cycle, scanned = _walk(parents, edge.base, edge.derived)
+            spent += scanned
+            since += scanned
+            if since >= _WORK_POLL:
+                since = 0
+                if should_cancel is not None and should_cancel():
+                    raise AnalysisCancelled("cancelled")
         if cycle is None:
             notes.add(f"the base chain above {edge.base:#x} is too deep or too wide; the edge from "
                       f"{edge.derived:#x} was dropped")
@@ -325,7 +365,11 @@ def infer(tables: Mapping[int, Table], stores: Iterable[VptrStore], calls: Itera
         if cycle:
             notes.add(f"dropped the edge {edge.derived:#x} -> {edge.base:#x} ({edge.evidence}): it closes a cycle")
             continue
-        parents.setdefault(edge.derived, []).append(edge.base)
+        parents.setdefault(edge.derived, {})[edge.base] = None
+        bases.add(edge.base)
         accepted.append(edge)
+    if unchecked:
+        notes.add(f"stopped checking the hierarchy for cycles after reading {spent} base entries; {unchecked} edges "
+                  "that would need a check were dropped")
     accepted.sort(key=lambda e: (e.derived, e.offset, e.base))
     return accepted, groups, notes.result()

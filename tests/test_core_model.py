@@ -46,6 +46,9 @@ def test_validation_errors():
         ExistingType(0x10, "strange")
     with pytest.raises(TypeError):
         ExistingType(0x10, "none", ("A", 1))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ExistingType(0x10, "ours", ("A", "VTable"), 1, ["A"])  # type: ignore[arg-type]
+    assert ExistingType(0x10, "ours", ("A", "VTable"), 1).recorded == ()
 
 
 def test_hunt_options_validation():

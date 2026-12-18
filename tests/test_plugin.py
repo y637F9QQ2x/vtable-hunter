@@ -141,6 +141,26 @@ def test_a_failing_start_releases_the_guard(monkeypatch):
     with pytest.raises(ZeroDivisionError):
         plugin.find_preview(view)
     assert not plugin._RUNNING
+    task = plugin.HuntTask(view, "preview")
+    with pytest.raises(ZeroDivisionError):
+        plugin._launch(view, task)
+    assert task.finished and not plugin._RUNNING  # no started, never-finished task is left in the status bar
+
+
+def test_a_refused_launch_finishes_its_task(monkeypatch):
+    """Constructing a BackgroundTaskThread already lists it as running; a refused launch must end it."""
+    view = bn.BinaryView(b"\0" * 32)
+    plugin._RUNNING.add(plugin._view_key(view))
+    busy = plugin.HuntTask(view, "preview")
+    here = plugin.HereTask(view, 0x10)
+    assert plugin._launch(view, busy) is None and plugin._launch(view, here) is None
+    assert busy.finished and here.finished and not busy.started and not here.started
+    plugin._RUNNING.clear()
+    unfinishable = plugin.HuntTask(view, "preview")
+    plugin._RUNNING.add(plugin._view_key(view))
+    monkeypatch.setattr(unfinishable, "finish", lambda: 1 / 0)
+    assert plugin._launch(view, unfinishable) is None  # a failing finish is logged, not raised
+    assert any("could not finish the task" in t for level, t, _g in bn.LOG if level == "debug")
 
 
 def test_failures_are_logged_and_reported(monkeypatch):

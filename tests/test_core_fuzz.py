@@ -4,7 +4,8 @@ Every parser gets at least 2000 mutations: the memory image (through the run
 search, at several window sizes, and the whole pipeline, with mutated facts,
 symbols, code maps, region shapes, search ranges and type states), the byte
 reader, symbol names, the code map, the hierarchy inference and the reports.
-Each iteration must finish quickly, and a watchdog ends the process with a
+With ``VTABLE_HUNTER_PERF=1`` each iteration must also finish under a CPU-time
+bound (never in the default run), and a watchdog ends the process with a
 traceback instead of letting a real hang block the run.
 """
 
@@ -23,16 +24,16 @@ from vtable_hunter.core import names, report
 from vtable_hunter.core.codemap import CodeMap
 from vtable_hunter.core.errors import ParseError
 from vtable_hunter.core.hierarchy import MAX_OVERWRITES, infer
-from vtable_hunter.core.hunt import hunt, hunt_at
-from vtable_hunter.core.memory import DEFAULT_WINDOW, ByteReader, MemoryImage, Region
-from vtable_hunter.core.model import (APPLY, FUNC, MAX_VPTR_OFFSET, MSVC, STATES, SYM_DATA, TYPE_ABSENT, TYPE_EMPTY,
-                                      TYPE_OTHER, TYPE_OURS, TYPE_STRUCT, CtorCall, Edge, ExistingType, HuntOptions,
-                                      HuntResult, RefInfo, ScanRange, Slot, Symbol, Table, TablePlan, VptrStore,
-                                      vptr_offset_ok)
+from vtable_hunter.core.hunt import MAX_VBASE_WORDS, Hunter, hunt, hunt_at
+from vtable_hunter.core.memory import DEFAULT_WINDOW, ByteReader, MemoryImage, Region, merge_spans, split_executable
+from vtable_hunter.core.model import (APPLY, CONST, FUNC, ITANIUM, MAX_VPTR_OFFSET, MSVC, STATES, SYM_DATA,
+                                      TABLE_KINDS, TYPE_ABSENT, TYPE_EMPTY, TYPE_OTHER, TYPE_OURS, TYPE_STRUCT,
+                                      CtorCall, Edge, ExistingType, HuntOptions, HuntResult, RefInfo, ScanRange, Slot,
+                                      Symbol, Table, TablePlan, VptrStore, vptr_offset_ok)
 from vtable_hunter.core.names import MAX_COMPONENT_CHARS, MAX_COMPONENTS
-from vtable_hunter.core.scan import explicit_run, find_runs
+from vtable_hunter.core.scan import explicit_run, find_runs, itanium_header
 
-from vtfixtures import forest, itanium_mi, msvc_pair
+from vtfixtures import Scenario, forest, itanium_mi, msvc_pair
 
 ITERATIONS = 2000
 #: CPU seconds one iteration may take (an algorithmic regression, not a slow machine, exceeds it).
@@ -213,9 +214,11 @@ def test_mutated_images_and_facts_through_the_pipeline(seed):
             hostile_symbols = mutate_symbols(sc, symbols, rng, targets)
             search = mutate_ranges(ranges, rng)
             refs2, stores2, calls2 = mutate_facts(rng, refs, stores, calls, targets)
-            existing = {rng.choice(targets): ExistingType(0, rng.choice(STATES),
-                                                          rng.choice((("A", "VTable"), (), ("\x00|`",) * 3)))
-                        for _ in range(2)}
+            existing = {}
+            for _ in range(2):  # also the class a stored state records (a hostile one included)
+                name = rng.choice((("A", "VTable"), (), ("\x00|`",) * 3))
+                existing[rng.choice(targets)] = ExistingType(0, rng.choice(STATES), name, 0,
+                                                             rng.choice(((), name[:-1], ("B",))))
             options = HuntOptions(sc.abi, rng.randrange(0, 101), rng.randint(1, 4), rng.randint(1, 50),
                                   rng.choice((1, 2, 64, 4096)))
             # a search over data never raises: only an explicit start may be refused (ParseError)
@@ -247,9 +250,9 @@ def test_mutated_images_and_facts_through_the_pipeline(seed):
             assert all(run.slots for run in runs)
             assert runs == find_runs(mutated, search, codes, abi=sc.abi, max_slots=max_slots, split_long=split_long,
                                      window=DEFAULT_WINDOW)
-            if os.environ.get("VTABLE_HUNTER_PERF"):
+            if os.environ.get("VTABLE_HUNTER_PERF") == "1":
                 assert time.process_time() - begun < ITERATION_SECONDS
-    if os.environ.get("VTABLE_HUNTER_PERF"):
+    if os.environ.get("VTABLE_HUNTER_PERF") == "1":
         assert time.process_time() - started < 120
 
 
@@ -296,7 +299,8 @@ def test_symbol_names_never_raise():
     seeds = ["??_7Foo@Bar@@6B@", "??_7D@@6BB@@@", "Foo::`vftable'{for `Bar'}", "const A::`vftable'", "_ZTV3Foo",
              "_ZTVN2ns3FooE", "_ZTVSt9exception", "vtable for a::b<c>", "_vtable_for_X", "_vtable_for_X{for `Y'}",
              "Foo::bar(int) const", "sub_401000", "__imp___purecall", "~Foo"]
-    alphabet = "?@_$`'{}<>()[]:,. 0123456789abcXYZ\x00\n\u00e9\u200b\ud7ff\u4e2d"
+    # non-ASCII digits (Arabic-Indic, fullwidth, Devanagari, superscript) pass str.isdigit but are no length
+    alphabet = "?@_$`'{}<>()[]:,. 0123456789abcXYZ\x00\n\u00e9\u200b\ud7ff\u4e2d\u0660\uff10\u0967\u00b2"
     for number in range(ITERATIONS):
         text = list(rng.choice(seeds))
         for _ in range(rng.randint(0, 8)):
@@ -319,6 +323,98 @@ def test_symbol_names_never_raise():
         assert len(names.short_member(candidate)) <= names.MAX_MEMBER_CHARS
         assert len(names.sanitize_component(candidate, 64, number)) <= 64
         names.member_name(number % 7, candidate, set())
+
+
+def _offset_word(value: int) -> bool:
+    """A pointer-aligned virtual base or vcall offset of at most MAX_VPTR_OFFSET (64-bit words)."""
+    offset = value - (1 << 64) if value >> 63 else value
+    return not offset % 8 and abs(offset) <= MAX_VPTR_OFFSET
+
+
+def test_virtual_base_anchors_on_hostile_groups():
+    """Random words in front of an Itanium header: an anchor moves past them only onto a verified address point.
+
+    The oracle: a ``_ZTV`` symbol on a group whose 1 to MAX_VBASE_WORDS
+    leading words are all aligned offsets (no code pointer), followed by an
+    offset-to-top of 0 and a null or data typeinfo, anchors the first slot;
+    any other word in front, a nonzero offset-to-top or a code typeinfo
+    leaves the symbol where it says.  Every anchor anywhere obeys the rules of
+    the scan, whatever the symbol address.
+    """
+    rng = random.Random(43)
+    mask = (1 << 64) - 1
+    with watchdog():
+        for number in range(ITERATIONS):
+            sc = Scenario(ITANIUM)
+            relro = sc.section(".data.rel.ro", CONST)
+            f = [sc.function() for _ in range(3)]
+            sc.put(relro, [0x77])  # not code: no run starts before the group
+            words = (-8 & mask, 0, 8, 16, 24, 0x1000, -32 & mask, MAX_VPTR_OFFSET, -MAX_VPTR_OFFSET & mask,  # offsets
+                     4, 12, MAX_VPTR_OFFSET + 8, 1 << 40, relro.base, f[2], mask)                      # anything else
+            good = rng.random() < 0.5
+            count = rng.choice((1, 2, 3, rng.randint(1, MAX_VBASE_WORDS), MAX_VBASE_WORDS, MAX_VBASE_WORDS + 1,
+                                rng.randint(0, MAX_VBASE_WORDS + 4)))
+            front = [rng.choice(words[:9] if good else words) for _ in range(count)]
+            offset_to_top = 0 if good or rng.random() < 0.5 else rng.choice((-16 & mask, 8, 4))
+            typeinfo = rng.choice((0, relro.base)) if good or rng.random() < 0.5 else f[2]
+            group = sc.put(relro, front + [offset_to_top, typeinfo])
+            point = sc.put(relro, [f[0], f[1]])
+            sc.put(relro, [0x77])
+            at = rng.choice((group, group, group, group + 8, group + 4, point - 16, point, relro.base, f[0],
+                             relro.base + 0x100000))
+            sc.symbols.append((at, "", rng.choice(("_ZTV1A", "_ZTVN2ns1AE"))))
+            if rng.random() < 0.2:
+                sc.symbols.append((group + 8 * rng.randrange(count + 3), "vtable for B", ""))
+            image, cmap = sc.image(), sc.codemap()
+            hunter = Hunter(image, cmap, sc.ranges(), sc.core_symbols(), HuntOptions(ITANIUM))
+            anchors = hunter.anchors()
+            run_starts = {run.start for run in hunter.runs()}
+            for table, anchor in anchors.items():
+                assert anchor.address_point_delta == table - anchor.address
+                if table in (anchor.address, anchor.address + 16):
+                    continue
+                # moved past virtual base / vcall offsets: a run start with an offset-to-top 0 header behind them
+                skipped = (table - anchor.address) // 8 - 2
+                assert not (table - anchor.address) % 8 and 1 <= skipped <= MAX_VBASE_WORDS, (number, hex(table))
+                assert table in run_starts
+                header = itanium_header(image, table)
+                assert header is not None and header.offset_to_top == 0 and header.address == table - 16
+                for k in range(skipped):
+                    value = image.try_ptr(anchor.address + 8 * k)
+                    assert value is not None and _offset_word(value) and cmap.classify(value)[0] not in TABLE_KINDS
+            if at == group and count and point in run_starts:  # (no word in front: the plain two-word header)
+                well_formed = count <= MAX_VBASE_WORDS and all(_offset_word(w) and w != f[2] for w in front) \
+                    and offset_to_top == 0 and typeinfo != f[2]
+                found = anchors.get(point)
+                assert (found is not None and found.address == group) == well_formed, (number, count, front)
+
+
+def test_split_executable_on_random_spans():
+    """Executable spans cut at data sections: the pieces tile each span, executable exactly outside the data."""
+    rng = random.Random(47)
+    for _ in range(ITERATIONS):
+        spans = []
+        for _ in range(rng.randint(0, 5)):
+            lo = rng.randrange(0x400)
+            spans.append((lo, lo + rng.randrange(-16, 0x200), rng.random() < 0.9, rng.random() < 0.5,
+                          rng.random() < 0.6))
+        data = [(lo, lo + rng.randrange(-16, 0x100)) for lo in (rng.randrange(0x500) for _ in range(rng.randint(0, 6)))]
+        out = split_executable(spans, data)
+        cuts = merge_spans(data)
+        assert all(lo < hi for lo, hi, *_flags in out)  # no empty or inverted piece
+        position = 0
+        for lo, hi, readable, writable, executable in spans:
+            covered = lo
+            while covered < hi:
+                piece = out[position]
+                position += 1
+                assert piece[0] == covered and piece[1] <= hi and piece[2:4] == (readable, writable)
+                inside = any(a <= piece[0] < b for a, b in cuts)
+                assert piece[4] == (executable and not inside)
+                if executable:  # one side of every data boundary
+                    assert not any(piece[0] < edge < piece[1] for a, b in cuts for edge in (a, b))
+                covered = piece[1]
+        assert position == len(out)
 
 
 def test_code_maps_from_hostile_inputs():
@@ -390,8 +486,40 @@ def test_hierarchy_inference_on_random_facts():
             assert all(secondary in tables and primary in tables and offset > 0 and vptr_offset_ok(offset, ptrsize)
                        for secondary, (primary, offset) in groups.items())
             assert len(notes) <= 201
-            if os.environ.get("VTABLE_HUNTER_PERF"):
+            if os.environ.get("VTABLE_HUNTER_PERF") == "1":
                 assert time.process_time() - begun < ITERATION_SECONDS
+
+
+def test_hierarchy_stays_acyclic_once_the_cycle_budget_is_spent(monkeypatch):
+    """Random call graphs (cycles included) with a tiny shared cycle-check budget: still no cycle, no crash."""
+    from vtable_hunter.core import hierarchy
+
+    rng = random.Random(53)
+    with watchdog():
+        for _ in range(ITERATIONS):
+            monkeypatch.setattr(hierarchy, "MAX_CYCLE_WORK", rng.choice((0, 0, 1, 2, 4, 16, 1 << 25)))
+            count = rng.randint(2, 12)
+            tables = {}
+            stores = []
+            functions = [0x900000 + 0x100 * i for i in range(count)]
+            for index in range(count):
+                address = 0x1000 + 0x1000 * index
+                slots = tuple(Slot(address + 8 * i, 0x10 + rng.randrange(6), FUNC, 0x10 + rng.randrange(6))
+                              for i in range(rng.randint(1, 4)))
+                tables[address] = Table(address, address + 8 * len(slots), slots)
+                stores.append(VptrStore(functions[index], 0, 50, 0, 0, 0, address))
+            calls = []
+            for _ in range(rng.randint(1, 3 * count)):
+                caller, callee = rng.choice(functions), rng.choice(functions)
+                offset = rng.choice((0, 8, 16, 24))
+                order = rng.randrange(40)
+                calls.append(CtorCall(caller, order, order, callee, 0, offset, 0))
+                if offset:  # the caller's table also overwrites that location after the call
+                    stores.append(VptrStore(caller, order + 1, order + 1, 0, 0, offset,
+                                            0x1000 + 0x1000 * functions.index(caller)))
+            edges, _groups, notes = infer(tables, stores, calls, max_edges=rng.choice((4, 64)), ptrsize=8)
+            assert _acyclic(edges) and all(e.derived != e.base for e in edges)
+            assert all(vptr_offset_ok(e.offset, 8) for e in edges) and len(notes) <= 201
 
 
 def test_reports_and_comments_with_hostile_names():

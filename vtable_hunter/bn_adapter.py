@@ -14,14 +14,14 @@ from .core.codemap import MAX_FUNCTIONS, CodeMap
 from .core.errors import AnalysisCancelled
 from .core.hunt import Hunter
 from .core.ilwalk import Walker
-from .core.memory import Extent, MemoryImage, Region
+from .core.memory import Extent, MemoryImage, Region, merge_spans, split_executable
 from .core.model import (CODE, CONST, DATA, FILL, FUNC, ITANIUM, MSVC, RAW, RELRO, STATE_EMPTY, STATE_NONE,
                          STATE_OURS, STATE_POINTER, STATE_STRUCT, STATE_USER, SYM_DATA, TYPE_ABSENT, TYPE_EMPTY,
                          TYPE_OTHER, TYPE_OURS, TYPE_STRUCT, CtorCall, ExistingType, HuntOptions, HuntResult, RefInfo,
                          ScanRange, Symbol, Table, TablePlan, VptrStore)
 from .core.names import is_default_name, is_pure_virtual, split_scope
 from .core.report import merge_comment, name_text
-from .core.scan import subtract_ranges
+from .core.scan import excluded_section, got_section, relro_section, subtract_ranges
 
 __all__ = [
     "ApplyOptions", "ApplySummary", "LOGGER_NAME", "STATE_KEY", "STATE_VERSION", "TAG_ICON", "TAG_TYPE",
@@ -66,21 +66,14 @@ SYMBOL_WINDOW = 1 << 24
 MAX_ON_DEMAND = 65536
 #: Data variables examined inside one table before it is written.
 MAX_INNER_VARS = 64
+#: Items (or slot types) written between two cancellation checks while applying.
+SLOT_POLL = 256
+#: Slots typed between two progress updates of the table loop.
+TYPING_POLL = 1024
 
 Progress = Optional[Callable[[str], None]]
 Cancelled = Optional[Callable[[], bool]]
 
-#: Sections that hold code, import pointers, initializer lists or metadata, never virtual tables.
-_EXCLUDED = (".text", "__text", ".plt", ".plt.got", ".plt.sec", "__stubs", "__stub_helper", ".init", ".fini",
-             ".got", ".got.plt", "__got", "__la_symbol_ptr", "__nl_symbol_ptr", "__auth_got", "__auth_ptr",
-             ".idata", ".edata", ".pdata", ".xdata", ".reloc", ".tls", ".tdata", ".tbss", ".bss", "__bss",
-             "__common", ".eh_frame", ".eh_frame_hdr", ".gcc_except_table", ".dynsym", ".dynstr", ".dynamic",
-             ".rela.dyn", ".rela.plt", ".rel.dyn", ".rel.plt", ".gnu.hash", ".hash", ".symtab", ".strtab",
-             ".shstrtab", ".init_array", ".fini_array", ".preinit_array", ".ctors", ".dtors", "__mod_init_func",
-             "__mod_term_func", "__init_offsets", ".interp", ".note", ".comment", ".debug", "extern", ".extern",
-             ".synthetic_builtins", ".crt")
-_EXCLUDED_PREFIXES = (".debug", ".note", ".rela", ".rel.", ".gnu.version", ".gnu_debug", ".comment")
-_GOT = (".got", ".got.plt", "__got", "__auth_got", "__nl_symbol_ptr", "__la_symbol_ptr")
 #: The bounds of the MSVC CRT initializer and terminator tables (merged into .rdata by the linker).
 _CRT_BOUNDS = ("xc_a", "xc_z", "xi_a", "xi_z", "xp_a", "xp_z", "xt_a", "xt_z")
 
@@ -187,6 +180,19 @@ def _segment_spans(bv) -> List[Tuple[int, int, bool, bool, bool]]:
     return spans
 
 
+def _data_spans(bv) -> List[Tuple[int, int]]:
+    """The merged spans of the data sections: never code, also in an R-X segment (no ``-z separate-code``)."""
+    sections = dict(getattr(bv, "sections", None) or {})
+    if not sections:
+        return []
+    semantics = bn.SectionSemantics
+    data_kinds = (semantics.ReadOnlyDataSectionSemantics, semantics.ReadWriteDataSectionSemantics)
+    spans = [(section.start, section.end) for section in sections.values()
+             if getattr(section, "semantics", None) in data_kinds]
+    spans += [(rng.start, rng.end) for rng in scan_ranges(bv, True)]
+    return merge_spans(spans)
+
+
 def _file_length(bv) -> Optional[int]:
     """The length of the file behind ``bv`` (its raw parent view), when known."""
     for view in (getattr(bv, "parent_view", None), bv):
@@ -199,16 +205,6 @@ def _file_length(bv) -> Optional[int]:
         if isinstance(length, int) and not isinstance(length, bool) and length > 0:
             return length
     return None
-
-
-def _merge_spans(spans: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:
-    merged: List[Tuple[int, int]] = []
-    for lo, hi in sorted((lo, hi) for lo, hi in spans if hi > lo):
-        if merged and lo <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
-        else:
-            merged.append((lo, hi))
-    return merged
 
 
 def _read_span(bv, start: int, length: int, cancelled: Cancelled) -> bytes:
@@ -231,7 +227,8 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES, *, wanted: Optional[Se
                     cancelled: Cancelled = None) -> MemoryImage:
     """The file-backed memory of ``bv`` as a :class:`MemoryImage`.
 
-    Every readable segment is mapped (see :func:`_segment_spans`).  Without
+    Every readable segment is mapped (see :func:`_segment_spans`), its data
+    sections not executable (:func:`_data_spans`).  Without
     ``wanted`` all of its bytes are read; with ``wanted`` only the bytes of
     those ``[start, end)`` spans are, and the rest of the binary is described
     by permission-only extents.  At most ``max_bytes`` bytes, and at most
@@ -240,12 +237,12 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES, *, wanted: Optional[Se
     read, with a warning and a note.
     """
     ptrsize, big_endian = view_arch(bv)
-    spans = _segment_spans(bv)
+    spans = split_executable(_segment_spans(bv), _data_spans(bv))
     file_length = _file_length(bv)
     budget = max_bytes if file_length is None else min(max_bytes, IMAGE_FILE_FACTOR * file_length + (1 << 20))
     extents = [Extent(lo, hi, True, writable, executable) for lo, hi, readable, writable, executable in spans
                if readable and hi > lo]
-    wanted_spans = None if wanted is None else _merge_spans((lo, hi) for lo, hi in wanted)
+    wanted_spans = None if wanted is None else merge_spans((lo, hi) for lo, hi in wanted)
     pieces: List[Tuple[int, int, bool, bool]] = []
     for lo, hi, readable, writable, executable in spans:
         if not readable or hi <= lo:
@@ -276,26 +273,6 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES, *, wanted: Optional[Se
     return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian, extents=extents)
 
 
-def _tail(lowered: str) -> str:
-    """The section part of a Mach-O ``__SEGMENT.__section`` name (the name itself otherwise)."""
-    return lowered.rsplit(".", 1)[-1] if lowered.startswith("__") and "." in lowered else lowered
-
-
-def _excluded(name: str) -> bool:
-    lowered = name.lower()
-    return lowered in _EXCLUDED or _tail(lowered) in _EXCLUDED or lowered.startswith(_EXCLUDED_PREFIXES)
-
-
-def _relro(name: str) -> bool:
-    lowered = name.lower()
-    return lowered.startswith(".data.rel.ro") or _tail(lowered) in ("__const", "__auth_const")
-
-
-def _got(name: str) -> bool:
-    lowered = name.lower()
-    return lowered in _GOT or _tail(lowered) in _GOT
-
-
 def _segment_flags(bv, address: int) -> Tuple[bool, bool]:
     for segment in getattr(bv, "segments", None) or []:
         if segment.start <= address < segment.end:
@@ -321,10 +298,10 @@ def scan_ranges(bv, writable: bool = False) -> List[ScanRange]:
         kind_of = getattr(section, "semantics", semantics.DefaultSectionSemantics)
         if kind_of in (semantics.ReadOnlyCodeSectionSemantics, semantics.ExternalSectionSemantics):
             continue
-        if _excluded(text) or section.end <= section.start:
+        if excluded_section(text) or section.end <= section.start:
             continue
         seg_writable, seg_executable = _segment_flags(bv, section.start)
-        if _relro(text):
+        if relro_section(text):
             kind = RELRO
         elif kind_of == semantics.ReadOnlyDataSectionSemantics:
             kind = CONST
@@ -345,7 +322,8 @@ def scan_ranges(bv, writable: bool = False) -> List[ScanRange]:
 
 
 def _got_ranges(bv) -> List[Tuple[int, int]]:
-    return [(s.start, s.end) for name, s in dict(getattr(bv, "sections", None) or {}).items() if _got(str(name))]
+    sections = dict(getattr(bv, "sections", None) or {})
+    return [(s.start, s.end) for name, s in sections.items() if got_section(str(name))]
 
 
 def _in_ranges(ranges: Sequence[Tuple[int, int]], address: int) -> bool:
@@ -363,7 +341,7 @@ def _symbol_spans(bv) -> List[Tuple[int, int]]:
         lo, hi = getattr(item, "start", None), getattr(item, "end", None)
         if isinstance(lo, int) and isinstance(hi, int) and hi > lo:
             spans.append((lo, hi))
-    return _merge_spans(spans)
+    return merge_spans(spans)
 
 
 def _all_symbols(bv, cancelled: Cancelled = None) -> Iterator:
@@ -491,6 +469,10 @@ def code_map(bv, facts: SymbolFacts, *, progress: Progress = None, cancelled: Ca
             except Exception as exc:
                 log("debug", f"no address range for the function at {start:#x}: {exc}")
     executable = [(s.start, s.end) for s in getattr(bv, "segments", None) or [] if getattr(s, "executable", False)]
+    data = _data_spans(bv)
+    if data:
+        kept = subtract_ranges([ScanRange(lo, hi, "", RAW) for lo, hi in executable if hi >= lo], data)
+        executable = [(rng.start, rng.end) for rng in kept]
     alignment, thumb = _code_alignment(bv)
     return CodeMap(starts, spans, executable, facts.externs, pure=facts.pure, alignment=alignment, thumb=thumb)
 
@@ -842,16 +824,19 @@ def existing_types(bv, addresses: Iterable[int], state: Mapping[str, object], *,
 
     A table that starts inside a data variable with a structure type or a
     user type, or (with ``ends``) that would cover the start of one, is kept
-    like a table that carries such a type itself.
+    like a table that carries such a type itself.  Only a type of an earlier
+    run at the address itself gets the class its state records (``recorded``).
     """
     ours = _ownership(state)
+    written = state.get("tables") if isinstance(state, Mapping) else None
+    written = written if isinstance(written, Mapping) else {}
     classes = bn.TypeClass
     out: Dict[int, ExistingType] = {}
     for count, address in enumerate(sorted(set(addresses))):
         if not count % 4096:
             _check_cancel(cancelled)
         var, inside = _covering_var(bv, address)
-        if var is not None and inside:
+        if var is not None and inside:  # a neighbour's type keeps the table but names no class
             kept = _guarding(bv, var, ours)
             out[address] = ExistingType(address, kept.state, kept.type_name, kept.members) if kept is not None \
                 else ExistingType(address, STATE_POINTER)
@@ -860,10 +845,21 @@ def existing_types(bv, addresses: Iterable[int], state: Mapping[str, object], *,
         end = ends.get(address) if ends else None
         if end is not None and found.state in (STATE_NONE, STATE_POINTER, STATE_EMPTY):  # it would be written
             kept = _guard_inside(bv, address, end, ours)
-            if kept is not None:
+            if kept is not None:  # nor does the type of a variable inside the table
                 found = ExistingType(address, kept.state, kept.type_name, kept.members)
+        elif found.state == STATE_OURS:
+            found = ExistingType(address, found.state, found.type_name, found.members,
+                                 _state_class(written.get(address), found.type_name))
         out[address] = found
     return out
+
+
+def _state_class(entry: object, type_name: Tuple[str, ...]) -> Tuple[str, ...]:
+    """The class of a stored ``(class, slots, confidence)`` entry as components; ``()`` when unreadable."""
+    text = entry[0] if isinstance(entry, (tuple, list)) and entry and isinstance(entry[0], str) else ""
+    if text and text == "::".join(type_name[:-1]):
+        return tuple(type_name[:-1])
+    return (split_scope(text) or ()) if text else ()
 
 
 def _existing_at(bv, address: int, var, ours: _Ownership, classes) -> ExistingType:
@@ -972,17 +968,24 @@ def load_state(bv) -> Dict[str, object]:
         return empty
 
 
-def _store_state(bv, written: Sequence[TablePlan], defined: Mapping[str, str]) -> None:
+def _store_state(bv, written: Sequence[TablePlan], defined: Mapping[str, str], *,
+                 old: Optional[Mapping[str, object]] = None, cancelled: Cancelled = None,
+                 progress: Progress = None) -> None:
     """Record the written tables and the types defined (with fingerprints); names whose type is gone or changed
-    since are dropped."""
-    old = load_state(bv)
-    tables = dict(old["tables"])  # type: ignore[arg-type]
+    since are dropped.  ``old``: the state read at the start of the run; only its names are read back."""
+    if old is None:
+        old = load_state(bv)
+    tables = dict(old.get("tables") or {})  # type: ignore[call-overload]
     for plan in written:
         tables[plan.address] = ("::".join(plan.class_name), len(plan.slots), plan.confidence)
-    prints: Dict[str, str] = dict(old.get("fingerprints") or {})  # type: ignore[arg-type]
-    prints.update(defined)
-    kept: Dict[str, str] = {}
-    for name in sorted(set(old["types"]) | set(defined)):  # type: ignore[arg-type]
+    prints: Dict[str, str] = dict(old.get("fingerprints") or {})  # type: ignore[call-overload]
+    kept: Dict[str, str] = {name: digest for name, digest in defined.items() if digest}
+    earlier = sorted(set(old.get("types") or ()) - set(kept))  # type: ignore[call-overload]
+    for count, name in enumerate(earlier):
+        if not count % SLOT_POLL:
+            _check_cancel(cancelled)
+            if progress is not None:
+                progress(f"Saving state ({count}/{len(earlier)})")
         digest = prints.get(name)
         parts = split_scope(name)
         if not digest or parts is None:
@@ -993,6 +996,8 @@ def _store_state(bv, written: Sequence[TablePlan], defined: Mapping[str, str]) -
             alive = None
         if alive is not None and _fingerprint(alive) == digest:
             kept[name] = digest
+    _check_cancel(cancelled)
+    kept = dict(sorted(kept.items()))
     bv.store_metadata(STATE_KEY, {"version": STATE_VERSION,
                                   "tables": [[a, c, s, f] for a, (c, s, f) in sorted(tables.items())],
                                   "types": sorted(kept), "fingerprints": kept})
@@ -1017,7 +1022,7 @@ def hunt_view(bv, *, min_confidence: int = 60, min_slots: int = 2, max_tables: i
     ptrsize = view_arch(bv)[0]
     abi = view_abi(bv, facts.msvc_names, facts.itanium_names)
     if explicit_start is not None:
-        options = HuntOptions(abi, 0, 1, 1, explicit_start=explicit_start)
+        options = HuntOptions(abi, 0, 1, explicit_start=explicit_start)
         ranges: List[ScanRange] = [ScanRange(explicit_start, explicit_start, "", RAW)]
         # only the longest table that can start there (and its header) is read
         wanted = [(max(0, explicit_start - 4 * ptrsize), explicit_start + (options.max_slots_per_table + 4) * ptrsize)]
@@ -1243,8 +1248,9 @@ class _Types:
         except Exception:  # not readable back: no fingerprint, so a later run keeps it
             stored = None
         digest = _fingerprint(stored) if stored is not None else ""
-        if digest:
-            self.defined["::".join(name)] = digest
+        joined = "::".join(name)
+        if digest and split_scope(joined) == tuple(name):  # later runs look it up from the text
+            self.defined[joined] = digest
 
 
 def _points_to_named(type_obj) -> bool:
@@ -1260,13 +1266,17 @@ def _tag(bv, address: int, text: str) -> None:
     bv.add_tag(address, TAG_TYPE, text, user=True)
 
 
-def _apply_table(bv, plan: TablePlan, types: _Types, options: ApplyOptions, summary: ApplySummary) -> None:
+def _apply_table(bv, plan: TablePlan, types: _Types, options: ApplyOptions, summary: ApplySummary,
+                 cancelled: Cancelled = None) -> None:
     name = plan.type_name
     if not types.safe_to_define(name):
         summary.types_kept += 1
         return
-    members = [(index * types.ptrsize, types.slot(plan, index), plan.member_names[index])
-               for index in range(len(plan.slots))]
+    members = []
+    for index in range(len(plan.slots)):
+        if index and not index % SLOT_POLL:
+            _check_cancel(cancelled)
+        members.append((index * types.ptrsize, types.slot(plan, index), plan.member_names[index]))
     types.define(name, types.structure(members, len(plan.slots) * types.ptrsize))
     summary.types_defined += 1
     summary.defined.append("::".join(name))
@@ -1316,7 +1326,8 @@ def _apply_class(bv, cls, types: _Types, summary: ApplySummary) -> None:
     summary.defined.append("::".join(cls.name))
 
 
-def _create_functions(bv, result: HuntResult, summary: ApplySummary, cancelled: Cancelled) -> None:
+def _create_functions(bv, result: HuntResult, summary: ApplySummary, cancelled: Cancelled,
+                      progress: Progress = None) -> None:
     """Create a function at every undiscovered slot target, in the mode its pointer selects (ARM or Thumb)."""
     platform = getattr(bv, "platform", None)
     if platform is None:
@@ -1324,9 +1335,12 @@ def _create_functions(bv, result: HuntResult, summary: ApplySummary, cancelled: 
         return
     associated = getattr(platform, "get_associated_platform_by_address", None)
     thumb = set(result.thumb_targets)
+    total = len(result.functions_to_create)
     for index, target in enumerate(result.functions_to_create):
         if not index % 64:
             _check_cancel(cancelled)
+        if progress is not None and not index % SLOT_POLL:
+            progress(f"Creating functions ({index}/{total})")
         try:
             func_platform, address = platform, target
             if callable(associated):
@@ -1350,20 +1364,28 @@ def apply_plan(bv, result: HuntResult, options: ApplyOptions, *, progress: Progr
     tags; functions are created at undiscovered slot targets and default
     names are replaced.  The state (with a fingerprint of every type defined)
     is stored last, inside the same step.  Cancelling (or an error) inside
-    reverts everything.
+    reverts everything.  Cancellation is polled, and ``progress`` set, per
+    phase and every SLOT_POLL items or slots.
     """
     summary = ApplySummary()
     writing = result.writing
     state = load_state(bv)
     types = _Types(bv, result.ptrsize, result.abi, _Ownership(state))
     undo: Optional[_UndoState] = None
+
+    def say(text: str) -> None:
+        if progress is not None:
+            progress(text)
+
     try:
         with _undo_group(bv) as undo:
             try:
                 if options.create_functions and result.functions_to_create:
-                    _create_functions(bv, result, summary, cancelled)
-                for cls in result.classes:
+                    _create_functions(bv, result, summary, cancelled, progress)
+                for index, cls in enumerate(result.classes):
                     _check_cancel(cancelled)
+                    if not index % SLOT_POLL:
+                        say(f"Defining classes ({index}/{len(result.classes)})")
                     if not cls.define:
                         continue
                     try:
@@ -1372,29 +1394,34 @@ def apply_plan(bv, result: HuntResult, options: ApplyOptions, *, progress: Progr
                         raise
                     except Exception as exc:
                         _error(summary, f"could not define the class {name_text(cls.name)}: {exc}")
+                typed_slots = 0
                 for index, plan in enumerate(writing):
-                    if not index % 64:
+                    if not index % 64 or (typed_slots + len(plan.slots)) // TYPING_POLL != typed_slots // TYPING_POLL:
                         _check_cancel(cancelled)
-                        if progress is not None and index:
-                            progress(f"Typing tables ({index}/{len(writing)})")
+                        say(f"Typing tables ({index}/{len(writing)})")
+                    typed_slots += len(plan.slots)
                     try:
-                        _apply_table(bv, plan, types, options, summary)
+                        _apply_table(bv, plan, types, options, summary, cancelled)
                     except AnalysisCancelled:
                         raise
                     except Exception as exc:
                         _error(summary, f"could not type the table at {plan.address:#x}: {exc}")
                 if options.name_functions:
                     for index, entry in enumerate(result.function_names):
-                        if not index % 256:
+                        if not index % SLOT_POLL:
                             _check_cancel(cancelled)
+                            say(f"Naming functions ({index}/{len(result.function_names)})")
                         try:
                             if bv.get_function_at(entry.address) is not None and \
                                     _name(bv, entry.address, entry.name, bn.SymbolType.FunctionSymbol, summary):
                                 summary.functions_named += 1
                         except Exception as exc:
                             _error(summary, f"could not name the function at {entry.address:#x}: {exc}")
+                say("Saving state")
                 try:  # inside the undo step, so that Undo forgets the types of this run too
-                    _store_state(bv, writing, types.defined)
+                    _store_state(bv, writing, types.defined, old=state, cancelled=cancelled, progress=progress)
+                except AnalysisCancelled:
+                    raise
                 except Exception as exc:
                     log("debug", f"could not store {STATE_KEY}: {exc}")
             except AnalysisCancelled:

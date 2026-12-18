@@ -301,7 +301,9 @@ class Walker:
                         calls.append(CtorCall(self.start, getattr(instr, "address", 0),
                                               getattr(instr, "instr_index", 0), callee, root, base[1],
                                               root if root < FIRST_ROOT else -1))
-                for param in params[1:]:  # f(x, &local) also takes the local's address
+                # f(&local) and f(x, &local) take the local's address, whether or not the call is recorded (an
+                # indirect call, or one past max_calls)
+                for param in params:
                     if operation(param) in ("MLIL_ADDRESS_OF", "MLIL_ADDRESS_OF_FIELD"):
                         self.address_taken.add(variable_key(getattr(param, "src", None)))
                 for position, output in enumerate(list(getattr(instr, "output", None) or [])):

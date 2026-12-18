@@ -202,6 +202,173 @@ def test_offsets_from_the_binary_are_bounded():
     assert max(c.size for c in result.classes) == MAX_VPTR_OFFSET + 8
 
 
+class CountingSlots(tuple):
+    """A table's slots that count indexed reads (the function-owner walk reads ``base.slots[index]``)."""
+
+    def __new__(cls, items):
+        made = super().__new__(cls, items)
+        made.reads = 0
+        return made
+
+    def __getitem__(self, key):
+        self.reads += 1
+        return tuple.__getitem__(self, key)
+
+
+def counted(address: int, targets) -> Table:
+    slots = CountingSlots(Slot(address + 8 * i, t, FUNC, t) for i, t in enumerate(targets))
+    return Table(address, address + 8 * len(slots), slots, ".rdata")
+
+
+def test_function_owner_walks_stay_linear():
+    """Many edges at distinct offsets to one base, and many tables deriving from that table, sharing slot 0."""
+    shared, count = 0x10, 2000
+    base = counted(0x100, [0x20, 0x21])
+    middle = table(0x200, [shared, 0x22])
+    leaves = [table(0x10000 + 0x100 * j, [shared, 0x100000 + j]) for j in range(count)]
+    edges = [Edge(0x200, 0x100, 8 * k, "call", 3, 1) for k in range(1, count + 1)]
+    edges += [Edge(leaf.address, 0x200, 0, "call", 3, 1) for leaf in leaves]
+    phase = [""]
+    polls = []
+
+    def cancel():
+        polls.append(phase[0])
+        return False
+
+    result = plan([base, middle] + leaves, edges=edges, should_cancel=cancel,
+                  progress=lambda text: phase.__setitem__(0, text))
+    named = {f.address: f.name for f in result.function_names}
+    assert named[shared] == "class_200::vfunc_0" and len(result.edges) == 2 * count
+    assert base.slots.reads <= 2  # the base is checked once, not once per edge and per walk (count * count)
+    assert "Naming functions" in polls
+    # many different bases: each one is read once however many tables walk through the derived table
+    bases = [counted(0x400000 + 0x100 * k, [0x30 + k, 0x31]) for k in range(count)]
+    edges = [Edge(0x200, b.address, 8 * (k + 1), "call", 3, 1) for k, b in enumerate(bases)]
+    edges += [Edge(leaf.address, 0x200, 0, "call", 3, 1) for leaf in leaves]
+    result = plan(bases + [middle] + leaves, edges=edges)
+    assert {f.address: f.name for f in result.function_names}[shared] == "class_200::vfunc_0"
+    assert sum(b.slots.reads for b in bases) <= 2 * count
+
+
+def test_an_earlier_runs_own_vtable_type_names_its_class():
+    """A table an earlier run typed ``Foo::VTable`` (its own type, at that address, recorded as class Foo) is Foo."""
+    base = table(0x100, [0x10, 0x11])
+    derived = table(0x200, [0x10, 0x21])
+    secondary = table(0x300, [0x31])
+    edges = [Edge(0x200, 0x100, 0, "call", 3, 1)]
+    existing = {0x100: ExistingType(0x100, STATE_OURS, ("Foo", "VTable"), 2, ("Foo",))}
+    result = plan([base, derived, secondary], edges=edges, existing=existing, groups={0x300: (0x100, 16)},
+                  confirmed={0x300})
+    plans = by_address(result)
+    assert plans[0x100].status == KEPT_OURS and plans[0x100].class_name == ("Foo",)
+    assert plans[0x200].bases[0][0] == ("Foo",) and plans[0x200].this_class == ("class_200",)
+    assert {f.address: f.name for f in result.function_names}[0x10] == "Foo::vfunc_0"
+    assert plans[0x300].class_name == ("Foo",) and plans[0x300].type_name == ("Foo", "VTable_10")
+    named_for = {0x100: ExistingType(0x100, STATE_OURS, ("ns", "Bar", "VTable_for_X"), 2, ("ns", "Bar"))}
+    assert by_address(plan([base], existing=named_for))[0x100].class_name == ("ns", "Bar")
+
+
+def test_only_an_earlier_runs_recorded_type_names_a_kept_class():
+    """A ``Foo::VTable`` type that the user or another analysis applied (a base class's type on a derived table
+    is common), or one that the stored state does not record for that address, names no class."""
+    base = table(0x100, [0x10, 0x11])
+    derived = table(0x200, [0x10, 0x21])
+    edges = [Edge(0x200, 0x100, 0, "call", 3, 1)]
+    for known in (ExistingType(0x100, STATE_STRUCT, ("Foo", "VTable"), 2),
+                  ExistingType(0x100, STATE_STRUCT, ("Foo", "VTable"), 2, ("Foo",)),
+                  ExistingType(0x100, STATE_USER, ("Foo", "VTable"), 0, ("Foo",)),
+                  ExistingType(0x100, STATE_POINTER, ("Foo", "VTable"), 0, ("Foo",)),
+                  ExistingType(0x100, STATE_OURS, ("Foo", "VTable"), 2),  # no table recorded at this address
+                  ExistingType(0x100, STATE_OURS, ("Foo", "VTable"), 2, ("Bar",)),  # recorded as another class
+                  ExistingType(0x100, STATE_OURS, ("Foo",), 2, ("Foo",)),
+                  ExistingType(0x100, STATE_OURS, ("Foo", "Other"), 2, ("Foo",))):
+        result = plan([base, derived], edges=edges, existing={0x100: known})
+        plans = by_address(result)
+        assert plans[0x100].class_name == ("class_100",), known
+        assert plans[0x200].bases[0][0] == ("class_100",), known
+        assert {f.address: f.name for f in result.function_names}[0x10] == "class_100::vfunc_0", known
+
+
+def test_an_empty_vtable_type_names_its_class_but_one_with_members_does_not():
+    """As the README states: an empty or unresolved ``Foo::VTable`` (what PDB import applies) names the class Foo
+    and is filled, while a ``Foo::VTable`` structure with members that the user or another analysis applied
+    names no class and is kept."""
+    base = table(0x100, [0x10, 0x11])
+    derived = table(0x200, [0x10, 0x21])
+    edges = [Edge(0x200, 0x100, 0, "call", 3, 1)]
+    empty = plan([base, derived], edges=edges, existing={0x100: ExistingType(0x100, STATE_EMPTY, ("Foo", "VTable"))})
+    plans = by_address(empty)
+    assert plans[0x100].status == FILL and plans[0x100].class_name == ("Foo",)
+    assert plans[0x100].type_name == ("Foo", "VTable") and plans[0x200].bases[0][0] == ("Foo",)
+    assert {f.address: f.name for f in empty.function_names}[0x10] == "Foo::vfunc_0"
+    typed = plan([base, derived], edges=edges,
+                 existing={0x100: ExistingType(0x100, STATE_STRUCT, ("Foo", "VTable"), 2)})
+    plans = by_address(typed)
+    assert plans[0x100].status == KEPT_TYPED and plans[0x100].class_name == ("class_100",)
+    assert plans[0x200].bases[0][0] == ("class_100",)
+    assert {f.address: f.name for f in typed.function_names}[0x10] == "class_100::vfunc_0"
+
+
+def test_a_symbol_named_class_wins_over_a_recorded_name():
+    """A kept table at a lower address recorded as class Bar never takes the name from Bar's own symbol."""
+    kept = table(0x100, [0x10, 0x21])
+    bar = table(0x200, [0x10, 0x11], anchor=Anchor(0x200, "??_7Bar@@6B@", ("Bar",), MSVC))
+    edges = [Edge(0x100, 0x200, 0, "call", 3, 1)]
+    recorded = ExistingType(0x100, STATE_OURS, ("Bar", "VTable"), 2, ("Bar",))
+    for known in (recorded, ExistingType(0x100, STATE_STRUCT, ("Bar", "VTable"), 2)):
+        result = plan([kept, bar], edges=edges, existing={0x100: known},
+                      type_state=lambda name: TYPE_STRUCT if name == ("Bar", "VTable") else TYPE_ABSENT)
+        plans = by_address(result)
+        assert plans[0x200].class_name == ("Bar",) and plans[0x200].status == APPLY, known
+        assert plans[0x200].type_name == ("Bar", "VTable_200"), known  # Bar::VTable itself is taken
+        assert plans[0x100].class_name == ("class_100",) and plans[0x100].bases[0][0] == ("Bar",), known
+        assert [(c.name, c.define) for c in result.classes] == [(("Bar",), True)], known
+        assert sorted(f.name for f in result.function_names) == ["Bar::vfunc_0", "Bar::vfunc_1"], known
+    # a recorded name that an anchored table at a higher address, or another table's address name, now gives
+    third = table(0x300, [0x30, 0x31])
+    clash = ExistingType(0x100, STATE_OURS, ("class_300", "VTable_8"), 2, ("class_300",))
+    names = {p.address: p.class_name for p in plan([kept, third], existing={0x100: clash}).tables}
+    assert names == {0x100: ("class_100",), 0x300: ("class_300",)}
+    # two kept tables recorded under one name: the lower address keeps it, the other is anonymous
+    twin = table(0x400, [0x40, 0x41])
+    pair = {0x100: recorded, 0x400: ExistingType(0x400, STATE_OURS, ("Bar", "VTable_400"), 2, ("Bar",))}
+    names = {p.address: p.class_name for p in plan([kept, twin], existing=pair).tables}
+    assert names == {0x100: ("Bar",), 0x400: ("class_400",)}
+
+
+def test_planning_polls_by_slots():
+    """Long tables: the per-table planning (a member name per slot) is polled by slots, not per 256 tables."""
+    import pytest
+
+    from vtable_hunter.core.errors import AnalysisCancelled
+
+    tables = [table(0x100000 * (i + 1), [0x1000000 * (i + 1) + s for s in range(4096)]) for i in range(6)]
+    phase = [""]
+    polls = []
+
+    def track(text):
+        phase[0] = text
+
+    def count():
+        polls.append(phase[0])
+        return False
+
+    result = plan(tables, should_cancel=count, progress=track)
+    assert len(result.writing) == 6
+    planning = [text for text in polls if text.startswith("Planning")]
+    assert len(planning) >= sum(len(t.slots) for t in tables) // 4096
+    assert "Planning tables (5/6)" in planning
+
+    def stop_mid_phase():
+        polls.append(phase[0])
+        return sum(text.startswith("Planning") for text in polls) >= 3
+
+    polls.clear()
+    with pytest.raises(AnalysisCancelled):
+        plan(tables, should_cancel=stop_mid_phase, progress=track)
+    assert phase[0].startswith("Planning tables")
+
+
 def test_thumb_targets_progress_and_cancellation():
     import pytest
 

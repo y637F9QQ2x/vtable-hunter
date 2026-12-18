@@ -133,7 +133,7 @@ def test_scan_time_grows_linearly():
     runs = find_runs(image, ranges, cmap, abi=MSVC)
     elapsed = time.process_time() - started
     assert len(runs) == 4 * 256
-    if os.environ.get("VTABLE_HUNTER_PERF"):
+    if os.environ.get("VTABLE_HUNTER_PERF") == "1":
         assert elapsed < 30, elapsed
 
 

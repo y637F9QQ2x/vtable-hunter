@@ -51,6 +51,17 @@ def _weight(name: str) -> int:
     raise ValueError(name)
 
 
+def _store_kind(store: VptrStore, size: int, primary_objects: AbstractSet[Tuple[int, int]]) -> str:
+    """The weight name of one store (see the table in the module documentation)."""
+    if store.offset == 0 and store.base_param >= 0:
+        return "param_store"
+    if store.offset == 0 and store.base_kind in (BASE_LOCAL, BASE_NEW):
+        return "object_store"
+    if store.offset > 0 and vptr_offset_ok(store.offset, size) and (store.function, store.base) in primary_objects:
+        return "secondary_store"
+    return "other_store"
+
+
 def score(table: Table, stores: Iterable[VptrStore], edge_tables: AbstractSet[int],
           existing: Optional[ExistingType] = None, *,
           primary_objects: AbstractSet[Tuple[int, int]] = frozenset(), ptrsize: int = 0) -> Tuple[int, Tuple[str, ...]]:
@@ -64,24 +75,16 @@ def score(table: Table, stores: Iterable[VptrStore], edge_tables: AbstractSet[in
     total = 0
     evidence = []
     stores = list(stores)
-    store_kinds = set()
     size = ptrsize if ptrsize in (4, 8) else (table.end - table.address) // max(1, len(table.slots)) or 8
-    for store in stores:
-        if store.offset == 0 and store.base_param >= 0:
-            store_kinds.add("param_store")
-        elif store.offset == 0 and store.base_kind in (BASE_LOCAL, BASE_NEW):
-            store_kinds.add("object_store")
-        elif store.offset > 0 and vptr_offset_ok(store.offset, size) and \
-                (store.function, store.base) in primary_objects:
-            store_kinds.add("secondary_store")
-        else:
-            store_kinds.add("other_store")
+    kinds = [_store_kind(store, size, primary_objects) for store in stores]
+    store_kinds = set(kinds)
     for kind, text in (("param_store", "vptr store at offset 0 of a parameter"),
                        ("object_store", "vptr store at offset 0 of a local or new object"),
                        ("secondary_store", "vptr store beside a primary vptr"),
                        ("other_store", "stored by code")):
         if kind in store_kinds:
-            functions = len({s.function for s in stores})
+            # the functions with a store of this kind (the one the evidence names), not of every kind
+            functions = len({s.function for s, found in zip(stores, kinds) if found == kind})
             total += _weight(kind)
             evidence.append(f"{text} in {functions} function{'s' if functions != 1 else ''} ({_weight(kind):+d})")
             break

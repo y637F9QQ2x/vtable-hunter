@@ -16,7 +16,8 @@ from typing import Callable, Iterable, Iterator, List, Optional, Tuple
 
 from .errors import AnalysisCancelled, ParseError
 
-__all__ = ["ByteReader", "DEFAULT_WINDOW", "Extent", "MAX_ADDRESS", "MemoryImage", "Region"]
+__all__ = ["ByteReader", "DEFAULT_WINDOW", "Extent", "MAX_ADDRESS", "MemoryImage", "Region", "Span", "merge_spans",
+           "split_executable"]
 
 #: Bytes unpacked per step of :meth:`MemoryImage.slots` (cancellation is polled between steps).
 DEFAULT_WINDOW = 1 << 20
@@ -132,6 +133,53 @@ class Extent:
     readable: bool = True
     writable: bool = False
     executable: bool = False
+
+
+#: ``(start, end, readable, writable, executable)`` of a mapped span.
+Span = Tuple[int, int, bool, bool, bool]
+
+
+def merge_spans(spans: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Sorted ``[lo, hi)`` spans with overlapping and touching ones merged (empty ones are dropped)."""
+    merged: List[Tuple[int, int]] = []
+    for lo, hi in sorted((lo, hi) for lo, hi in spans if hi > lo):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def split_executable(spans: Iterable[Span], data: Iterable[Tuple[int, int]]) -> List[Span]:
+    """``spans`` with the parts of executable spans that lie in ``data`` (data sections) marked not executable.
+
+    Without ``-z separate-code`` (older binutils, most 32-bit ARM and x86
+    Linux builds, firmware) ``.rodata`` and ``.eh_frame`` share the R-X
+    segment with ``.text``: their bytes are data, never code.  Empty spans are
+    dropped.
+    """
+    cuts = merge_spans(data)
+    out: List[Span] = []
+    for lo, hi, readable, writable, executable in spans:
+        if hi <= lo:
+            continue  # empty (or inverted): nothing to map, also when a data section covers it
+        position = lo
+        if executable:
+            for data_lo, data_hi in cuts:
+                if data_hi <= position:
+                    continue
+                if data_lo >= hi:
+                    break
+                if data_lo > position:
+                    out.append((position, data_lo, readable, writable, True))
+                cut = min(data_hi, hi)
+                out.append((max(data_lo, position), cut, readable, writable, False))
+                position = cut
+                if position >= hi:
+                    break
+        if position < hi:
+            out.append((position, hi, readable, writable, executable))
+    return out
 
 
 def _clean_extents(extents: Iterable[Extent]) -> Tuple[Extent, ...]:

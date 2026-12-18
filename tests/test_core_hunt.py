@@ -91,6 +91,96 @@ def test_itanium_symbols_resolve_their_address_point():
     assert hunter.anchor_addresses() == sorted(anchors)
 
 
+def test_itanium_groups_with_virtual_base_offsets_anchor_their_address_point():
+    """``_ZTV1A`` over {vbase offset 8, offset-to-top 0, typeinfo 0, &A::f, &A::g}: the table is 3 words in."""
+    sc = Scenario(ITANIUM)
+    relro = sc.section(".data.rel.ro", CONST)
+    f = [sc.function() for _ in range(6)]
+    sc.put(relro, [0x77])
+    group = sc.put(relro, [8, 0, 0])
+    point = sc.put(relro, [f[0], f[1]])
+    sc.symbols.append((group, "", "_ZTV1A"))
+    sc.put(relro, [0x77])
+    # two virtual bases and a vcall offset in front of the header
+    wide = sc.put(relro, [16, 24, -8 & 0xFFFFFFFFFFFFFFFF, 0, 0])
+    wide_point = sc.put(relro, [f[2], f[3]])
+    sc.symbols.append((wide, "vtable for ns::W", ""))
+    sc.put(relro, [0x77])
+    # not offsets: a misaligned value, a huge value and a code pointer in front stop the search
+    odd = sc.put(relro, [12, 0, 0, f[4], f[5]])
+    sc.symbols.append((odd, "", "_ZTV3Odd"))
+    sc.put(relro, [0x77])
+    result = run(sc)
+    plans = {p.address: p for p in result.tables}
+    assert plans[point].class_name == ("A",) and plans[point].anchor == "_ZTV1A"
+    assert any(item.startswith("symbol _ZTV1A (+45)") for item in plans[point].evidence)
+    assert plans[point].status == APPLY
+    assert plans[wide_point].class_name == ("ns", "W")
+    assert plans[odd + 24].anchor == "" and plans[odd + 24].class_name == (f"class_{odd + 24:x}",)
+    hunter = Hunter(sc.image(), sc.codemap(), sc.ranges(), sc.core_symbols(), HuntOptions(ITANIUM))
+    anchors = hunter.anchors()
+    assert anchors[point].address_point_delta == 24 and anchors[wide_point].address_point_delta == 40
+    assert anchors[point].address == group and odd + 24 not in anchors
+    assert anchors[odd + 16].address_point_delta == 16  # unmatched: it stays where the symbol says, on no table
+
+
+def test_the_virtual_base_scan_is_bounded(monkeypatch):
+    sc = Scenario(ITANIUM)
+    relro = sc.section(".data.rel.ro", CONST)
+    f = [sc.function() for _ in range(2)]
+    zeros = sc.put(relro, [0] * (hunt_module.MAX_VBASE_WORDS + 4))
+    sc.put(relro, [f[0], f[1]])
+    sc.symbols.append((zeros, "", "_ZTV1Z"))         # more zero words than may be skipped
+    sc.symbols.append((zeros + 4, "", "_ZTV1U"))     # unaligned
+    sc.symbols.append((zeros + 0x100000, "", "_ZTV1M"))  # unmapped
+    sc.symbols.append((sc.code_base, "", "_ZTV1C"))  # in code
+    hunter = Hunter(sc.image(), sc.codemap(), sc.ranges(), sc.core_symbols(), HuntOptions(ITANIUM))
+    (run_start,) = [run.start for run in hunter.runs()]
+    assert run_start == zeros + 8 * (hunt_module.MAX_VBASE_WORDS + 4)
+    anchors = hunter.anchors()
+    assert run_start not in anchors and all(a.address_point_delta == 16 for a in anchors.values())
+    assert not hunter.notes
+    monkeypatch.setattr(hunt_module, "MAX_VBASE_SCAN", 3)
+    sc.put(relro, [0x77])
+    group = sc.put(relro, [8, 0, 0])
+    point = sc.put(relro, [f[0], f[1]])
+    sc.symbols.append((group, "", "_ZTV1A"))
+    hunter = Hunter(sc.image(), sc.codemap(), sc.ranges(), sc.core_symbols(), HuntOptions(ITANIUM))
+    assert point not in hunter.anchors() and any("virtual base offsets" in note for note in hunter.notes)
+
+
+def test_virtual_base_offsets_are_skipped_up_to_the_documented_limit():
+    """At most MAX_VBASE_WORDS (64, as the README states) vcall offsets in front of the header are skipped.
+
+    A nearly empty virtual primary base with many virtual functions puts one vcall offset per function in
+    front of offset-to-top: with exactly the limit the ``_ZTV`` symbol names the table, with one more it
+    names none (and no note is written, since no budget was spent up)."""
+    assert hunt_module.MAX_VBASE_WORDS == 64
+    mask = 0xFFFFFFFFFFFFFFFF
+    sc = Scenario(ITANIUM)
+    relro = sc.section(".data.rel.ro", CONST)
+    f = [sc.function() for _ in range(4)]
+    sc.put(relro, [0x77])
+    at_limit = sc.put(relro, [-8 * k & mask for k in range(1, hunt_module.MAX_VBASE_WORDS + 1)] + [0, 0])
+    limit_point = sc.put(relro, [f[0], f[1]])
+    sc.symbols.append((at_limit, "", "_ZTV5Limit"))
+    sc.put(relro, [0x77])
+    past_limit = sc.put(relro, [-8 * k & mask for k in range(1, hunt_module.MAX_VBASE_WORDS + 2)] + [0, 0])
+    past_point = sc.put(relro, [f[2], f[3]])
+    sc.symbols.append((past_limit, "vtable for Past", ""))
+    sc.put(relro, [0x77])
+    hunter = Hunter(sc.image(), sc.codemap(), sc.ranges(), sc.core_symbols(), HuntOptions(ITANIUM))
+    anchors = hunter.anchors()
+    assert limit_point - at_limit == 8 * (hunt_module.MAX_VBASE_WORDS + 2)
+    assert anchors[limit_point].address == at_limit and anchors[limit_point].components == ("Limit",)
+    assert past_point not in anchors and anchors[past_limit + 16].address_point_delta == 16
+    assert not hunter.notes
+    result = run(sc)
+    plans = {p.address: p for p in result.tables}
+    assert plans[limit_point].class_name == ("Limit",) and plans[limit_point].anchor == "_ZTV5Limit"
+    assert plans[past_point].anchor == "" and plans[past_point].class_name == (f"class_{past_point:x}",)
+
+
 def test_pdb_style_empty_types_are_filled():
     sc, w = msvc_pair()
     existing = {w["base"]: ExistingType(w["base"], STATE_EMPTY, ("Base", "VTable")),
@@ -120,6 +210,17 @@ def test_undiscovered_code_slots_are_created_and_scored_down():
     assert any("undiscovered code (-5)" in item for item in plans[mostly_known].evidence)
     assert plans[mostly_hidden].status == "below-threshold" and plans[mostly_hidden].confidence == 57
     assert result.functions_to_create == (hidden[0],)  # only applied tables create functions
+
+
+def test_a_data_symbol_with_a_non_ascii_digit_does_not_stop_the_search():
+    sc, w = msvc_pair()
+    refs, stores, calls = sc.facts()
+    hostile = [Symbol(0x10, "x", "_ZTV٠"), Symbol(0x20, "_ZTV０", ""), Symbol(0x30, "y", "_ZTVN٠E"),
+               Symbol(0x40, "__ZTV٠@GLIBCXX_3.4", "__ZTV٠@GLIBCXX_3.4"), Symbol(w["base"], "z", "_ZTV١A")]
+    result = hunt(sc.image(), sc.codemap(), sc.ranges(), hostile, HuntOptions(sc.abi), refs=refs, stores=stores,
+                  calls=calls)
+    assert {p.address for p in result.writing} == {w["base"], w["derived"]}
+    assert result.stats["anchors"] == 0 and result.table_at(w["base"]).anchor == ""
 
 
 def test_hunt_at_is_lenient():

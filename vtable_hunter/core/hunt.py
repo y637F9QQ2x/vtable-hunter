@@ -20,25 +20,29 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .codemap import CodeMap
 from .errors import AnalysisCancelled, ParseError
 from .hierarchy import infer
 from .memory import MemoryImage
-from .model import (ITANIUM, MAX_VPTR_OFFSET, RAW, STATE_EMPTY, SYM_DATA, Anchor, CtorCall, ExistingType,
-                    HuntOptions, HuntResult, RefInfo, Run, ScanRange, Symbol, Table, VptrStore)
+from .model import (ITANIUM, MAX_VPTR_OFFSET, RAW, STATE_EMPTY, SYM_DATA, TABLE_KINDS, Anchor, CtorCall,
+                    ExistingType, HuntOptions, HuntResult, RefInfo, Run, ScanRange, Symbol, Table, VptrStore)
 from .names import VTableName, is_default_name, parse_vtable_symbol
 from .plan import TypeState, build_plan
 from .scan import MAX_RUN_SLOTS, MAX_TABLE_SLOTS, MAX_TOTAL_SLOTS, explicit_run, find_runs, itanium_header, ref_queries, split_runs
 from .score import score
 
-__all__ = ["Hunter", "MAX_SYMBOLS", "NO_FUNCTIONS_NOTE", "hunt", "hunt_at"]
+__all__ = ["Hunter", "MAX_SYMBOLS", "MAX_VBASE_SCAN", "MAX_VBASE_WORDS", "NO_FUNCTIONS_NOTE", "hunt", "hunt_at"]
 
 #: Most symbols examined for anchors.
 MAX_SYMBOLS = 4_000_000
 #: Symbols examined between two cancellation checks.
 _SYMBOL_POLL = 8192
+#: Most virtual base and vcall offset words skipped after an Itanium group start to reach its address point.
+MAX_VBASE_WORDS = 64
+#: Most such words read for all anchors of one search together.
+MAX_VBASE_SCAN = 1 << 20
 NO_FUNCTIONS_NOTE = ("Binary Ninja has found no functions in this view yet; run VTable Hunter after the initial "
                      "analysis finishes.")
 
@@ -147,19 +151,65 @@ class Hunter:
             run = runs[index]
             return run.start <= address < run.end and not (address - run.start) % size
 
+        run_starts = frozenset(starts)
+        budget = [MAX_VBASE_SCAN]
         anchors: Dict[int, Anchor] = {}
         for count, (address, text, parsed) in enumerate(self._named):
             if not count % _SYMBOL_POLL:
                 self._check()
             delta = parsed.delta_pointers * size
             table = address + delta
-            if delta and not in_run(table) and in_run(address):
-                table = address  # the symbol already marks the first slot
+            if delta and not in_run(table):
+                if in_run(address):
+                    table = address  # the symbol already marks the first slot
+                elif parsed.delta_pointers == 2:
+                    point = self._virtual_base_point(address, run_starts, budget)
+                    if point is not None:
+                        table = point
             if table not in anchors:
                 anchors[table] = Anchor(address, text, parsed.components, parsed.scheme, parsed.for_base,
                                         table - address)
+        if budget[0] < 0:
+            self.notes.append(f"stopped looking past virtual base offsets after {MAX_VBASE_SCAN} words; some "
+                              "Itanium vtable symbols of classes with virtual bases were not matched to a table")
         self._anchors = anchors
         return anchors
+
+    def _virtual_base_point(self, address: int, run_starts: AbstractSet[int], budget: List[int]) -> Optional[int]:
+        """The address point of an Itanium vtable group whose header follows virtual base / vcall offsets.
+
+        A class with virtual bases puts vbase and vcall offsets in front of the
+        offset-to-top and typeinfo words, so ``_ZTV`` (the group start) is more
+        than two pointers in front of the first slot.  Words are skipped one at
+        a time (at most ``MAX_VBASE_WORDS``); each must be a pointer-aligned
+        offset of at most ``MAX_VPTR_OFFSET`` and no code pointer.  The first
+        run start whose header has an offset-to-top of 0 right after the
+        skipped words is the address point.
+        """
+        size = self.image.ptrsize
+        if address < 0 or address % size:
+            return None
+        sign = 1 << (8 * size - 1)
+        for extra in range(1, MAX_VBASE_WORDS + 1):
+            if budget[0] <= 0:
+                budget[0] = -1  # refused: noted once after the anchors
+                return None
+            budget[0] -= 1
+            if not budget[0] % _SYMBOL_POLL:
+                self._check()
+            skipped = address + (extra - 1) * size
+            value = self.image.try_ptr(skipped)
+            if value is None:
+                return None
+            offset = value - 2 * sign if value & sign else value
+            if offset % size or abs(offset) > MAX_VPTR_OFFSET or self.codemap.classify(value)[0] in TABLE_KINDS:
+                return None
+            point = address + (extra + 2) * size
+            if point in run_starts:
+                header = itanium_header(self.image, point)
+                if header is not None and header.offset_to_top == 0 and header.address == point - 2 * size:
+                    return point
+        return None
 
     def anchor_addresses(self) -> List[int]:
         """Every address a virtual table symbol names (for the empty-type count)."""

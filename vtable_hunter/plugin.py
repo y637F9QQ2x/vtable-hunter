@@ -175,6 +175,14 @@ def _view_key(bv) -> object:
     return ("session", session) if isinstance(session, int) else ("object", id(bv))
 
 
+def _finish(task: "_Task") -> None:
+    """End a task that will never run: constructing it already listed it among Binary Ninja's running tasks."""
+    try:
+        task.finish()
+    except Exception as exc:  # finishing is best effort; the caller reports the real problem
+        adapter.log("debug", f"could not finish the task: {exc}")
+
+
 def _launch(bv, task: "_Task") -> Optional["_Task"]:
     key = _view_key(bv)
     with _RUNNING_LOCK:
@@ -182,6 +190,7 @@ def _launch(bv, task: "_Task") -> Optional["_Task"]:
         if not busy:
             _RUNNING.add(key)
     if busy:
+        _finish(task)
         _notify(f"{MENU} is already running on {_file_name(bv)}. Wait for it to finish (or cancel it in the status "
                 "bar) and try again.", level="warn")
         return None
@@ -191,6 +200,7 @@ def _launch(bv, task: "_Task") -> Optional["_Task"]:
     except Exception:
         with _RUNNING_LOCK:
             _RUNNING.discard(key)
+        _finish(task)
         raise
     return task
 

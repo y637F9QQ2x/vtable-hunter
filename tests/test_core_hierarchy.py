@@ -211,6 +211,140 @@ def test_secondary_and_call_offsets_from_the_binary_are_bounded():
     assert hierarchy._pointer_size({1: Table(0, 6, (A.slots[0],))}) == 8
 
 
+def _many_offsets_to_one_base(count: int):
+    """T's constructor calls B's at ``count`` distinct offsets, and ``count`` classes derive from T."""
+    base = table(0x100, [0x10, 0x20])
+    middle = table(0x200, [0x10, 0x30, 0x40])
+    leaves = {0x10000 + 0x100 * j: table(0x10000 + 0x100 * j, [0x10, 0x50 + j]) for j in range(count)}
+    tables = {0x100: base, 0x200: middle, **leaves}
+    stores = [store(0x1000, 0, 0x100)]                                   # B's constructor
+    stores += [store(0x2000, 2 * k + 1, 0x200, offset=8 * k) for k in range(count + 1)]  # T at [this + 8k]
+    calls = [call(0x2000, 2 * k, 0x1000, offset=8 * k) for k in range(1, count + 1)]     # B::B(this + 8k)
+    for j, leaf in enumerate(sorted(leaves)):
+        function = 0x100000 + 0x10 * j
+        stores.append(store(function, 1, leaf))
+        calls.append(call(function, 0, 0x2000))
+    return tables, stores, calls
+
+
+def test_one_base_at_many_offsets_is_one_parent(monkeypatch):
+    count = 1500
+    tables, stores, calls = _many_offsets_to_one_base(count)
+    edges, _g, notes = edges_of(stores, calls, tables)
+    assert len(edges) == 2 * count and not any("too deep or too wide" in note for note in notes)
+    assert {(d, b) for d, b, o, *_r in edges if o} == {(0x200, 0x100)}
+    # with duplicates kept, each cycle check from T would read all of T's entries for the base
+    monkeypatch.setattr(hierarchy, "MAX_SCANNED", 8)
+    small, _g, notes = edges_of(stores, calls, tables)
+    assert small == edges and not any("too deep or too wide" in note for note in notes)
+
+
+def test_cycle_checks_read_a_bounded_number_of_entries(monkeypatch):
+    class Counting(list):
+        read = 0
+
+        def __iter__(self):
+            for item in list.__iter__(self):
+                Counting.read += 1
+                yield item
+
+    parents = {1: Counting([2] * 200_000), 2: Counting([3])}
+    assert hierarchy._reaches(parents, 1, 99) is None  # gave up: too many entries
+    assert Counting.read <= hierarchy.MAX_SCANNED + 1
+    Counting.read = 0
+    assert hierarchy._reaches({1: Counting([2, 2, 2]), 2: Counting([3])}, 1, 3) is True
+    assert hierarchy._reaches({1: Counting([2, 2, 2])}, 1, 3) is False and Counting.read <= 7
+    monkeypatch.setattr(hierarchy, "MAX_SCANNED", 2)
+    assert hierarchy._reaches({1: [2, 4], 2: [3]}, 1, 3) is None
+
+
+def _dense_hub(size: int, leaves: int):
+    """``size`` classes, each deriving from every earlier one (at distinct offsets), and ``leaves`` classes that
+    derive from the last of them: every cycle check from a leaf reads the whole hub."""
+    tables, stores, calls = {}, [], []
+    for i in range(size):
+        address = 0x1000 + 0x100 * i
+        tables[address] = table(address, [0x10 + i, 0x20])
+        function = 0x100000 + 0x1000 * i
+        stores.append(store(function, 0, address))
+        for k in range(i):
+            calls.append(call(function, 2 * k + 1, 0x100000 + 0x1000 * k, offset=8 * (k + 1)))
+            stores.append(store(function, 2 * k + 2, address, offset=8 * (k + 1)))
+    top = 0x100000 + 0x1000 * (size - 1)
+    for j in range(leaves):
+        address = 0x10000000 + 0x100 * j
+        tables[address] = table(address, [0x4000 + j, 0x20])
+        function = 0x20000000 + 0x100 * j
+        calls.append(call(function, 0, top))
+        stores.append(store(function, 1, address))
+    return tables, stores, calls
+
+
+def _reading(monkeypatch):
+    """Count the base entries all cycle checks read."""
+    read = [0]
+    walk = hierarchy._walk
+
+    def counting(parents, start, goal):
+        found, scanned = walk(parents, start, goal)
+        read[0] += scanned
+        return found, scanned
+
+    monkeypatch.setattr(hierarchy, "_walk", counting)
+    return read
+
+
+def test_cycle_checks_share_one_budget(monkeypatch):
+    """A dense hierarchy cannot make every edge's cycle check long: the walks share one budget."""
+    tables, stores, calls = _dense_hub(30, 300)
+    read = _reading(monkeypatch)
+    full, _g, notes = edges_of(stores, calls, tables)
+    assert len(full) == 30 * 29 // 2 + 300 and not any("stopped checking" in note for note in notes)
+    unbounded = read[0]
+    assert unbounded > 300 * (30 * 29 // 2)  # each leaf's check reads the whole hub
+    monkeypatch.setattr(hierarchy, "MAX_CYCLE_WORK", 2000)
+    read[0] = 0
+    bounded, _g, notes = edges_of(stores, calls, tables)
+    assert read[0] <= 2000 + hierarchy.MAX_SCANNED and read[0] < unbounded // 50
+    # here no derived class is any accepted edge's base when its edge comes: none can close a cycle, none is lost
+    assert bounded == full and not any("stopped checking" in note for note in notes)
+    # past the budget, an edge whose derived class is already a base would need a walk: dropped, with a note
+    chain = {0x100: table(0x100, [0x10, 0x11, 0x12]), 0x200: table(0x200, [0x10, 0x11]), 0x300: table(0x300, [0x10])}
+    stores = [store(0x1000, 1, 0x100), store(0x2000, 1, 0x200), store(0x3000, 0, 0x300)]
+    calls = [call(0x1000, 0, 0x2000), call(0x2000, 0, 0x3000)]
+    edges, _g, notes = edges_of(stores, calls, chain)
+    assert {(d, b) for d, b, *_r in edges} == {(0x100, 0x200), (0x200, 0x300)}
+    monkeypatch.setattr(hierarchy, "MAX_CYCLE_WORK", 0)
+    edges, _g, notes = edges_of(stores, calls, chain)
+    assert {(d, b) for d, b, *_r in edges} == {(0x100, 0x200)}
+    assert any("stopped checking the hierarchy for cycles" in note and "1 edges" in note for note in notes)
+
+
+def test_cycle_checks_poll_for_cancel_by_entries_read(monkeypatch):
+    tables, stores, calls = _dense_hub(30, 300)
+    polls = []
+
+    def counting():
+        polls.append(1)
+        return False
+
+    edges_of(stores, calls, tables, should_cancel=counting)
+    per_edge = len(polls)  # the polls of the other phases and of every 1024 edges
+    monkeypatch.setattr(hierarchy, "_WORK_POLL", 64)
+    polls.clear()
+    edges_of(stores, calls, tables, should_cancel=counting)
+    assert len(polls) - per_edge >= 300  # each leaf's check reads the whole hub (435 entries): one poll each
+    polls.clear()
+
+    def late():
+        polls.append(1)
+        return len(polls) > per_edge + 5
+
+    with pytest.raises(AnalysisCancelled):
+        edges_of(stores, calls, tables, should_cancel=late)
+    assert len(polls) == per_edge + 6
+
+
 def test_crowded_locations_are_left_unresolved():
     many = {0x10000 + 0x100 * i: table(0x10000 + 0x100 * i, [0x1000 + i]) for i in range(hierarchy.MAX_OVERWRITES + 2)}
     addresses = sorted(many)

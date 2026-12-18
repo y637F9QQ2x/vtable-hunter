@@ -8,7 +8,8 @@ import struct
 import pytest
 
 from vtable_hunter.core.errors import AnalysisCancelled, ParseError
-from vtable_hunter.core.memory import ByteReader, Extent, MemoryImage, Region
+from vtable_hunter.core.memory import (ByteReader, Extent, MemoryImage, Region, merge_spans,
+                                      split_executable)
 
 
 def test_byte_reader_reads_both_byte_orders():
@@ -158,3 +159,32 @@ def test_extents_map_memory_whose_bytes_were_not_read():
         MemoryImage([], extents=[(0, 8)])  # type: ignore[list-item]
     with pytest.raises(TypeError):
         MemoryImage([], extents=[Extent("0", 8)])  # type: ignore[arg-type]
+
+
+def test_merge_spans():
+    assert merge_spans([(5, 9), (0, 2), (2, 3), (8, 12), (20, 20), (30, 25)]) == [(0, 3), (5, 12)]
+    assert merge_spans([]) == []
+
+
+def test_executable_spans_are_split_at_data_sections():
+    """.rodata in the R-X segment (no ``-z separate-code``) is data: its part of the span is not executable."""
+    spans = [(0x1000, 0x5000, True, False, True), (0x6000, 0x7000, True, True, False),
+             (0x8000, 0x8000, True, False, True)]
+    data = [(0x4f00, 0x6800), (0x2000, 0x2100), (0x0800, 0x1100), (0x2080, 0x2100)]  # unsorted, overlapping
+    assert split_executable(spans, data) == [
+        (0x1000, 0x1100, True, False, False), (0x1100, 0x2000, True, False, True), (0x2000, 0x2100, True, False, False),
+        (0x2100, 0x4f00, True, False, True), (0x4f00, 0x5000, True, False, False), (0x6000, 0x7000, True, True, False)]
+    assert split_executable(spans[:1], []) == spans[:1]
+    code = [(0x1000, 0x2000, True, False, True)]
+    assert split_executable(code, [(0x0, 0x3000)]) == [(0x1000, 0x2000, True, False, False)]
+    assert split_executable(code, [(0x3000, 0x4000)]) == code
+
+
+def test_empty_executable_spans_inside_data_are_dropped():
+    """A zero-length (or inverted) executable span inside a data section gives no piece, like any empty span."""
+    data = [(0x80, 0x200)]
+    assert split_executable([(0x100, 0x100, True, False, True)], data) == []
+    assert split_executable([(0x180, 0x100, True, False, True)], data) == []
+    assert split_executable([(0x100, 0x100, True, False, False), (0x180, 0x100, True, True, False)], data) == []
+    assert split_executable([(0x100, 0x100, True, False, True), (0x1f0, 0x210, True, False, True)], data) == [
+        (0x1f0, 0x200, True, False, False), (0x200, 0x210, True, False, True)]

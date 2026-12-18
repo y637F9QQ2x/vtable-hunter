@@ -11,8 +11,8 @@ from vtable_hunter.core.errors import AnalysisCancelled, ParseError
 from vtable_hunter.core.memory import MemoryImage, Region
 from vtable_hunter.core.model import (CODE, CONST, DATA, FUNC, ITANIUM, MSVC, PURE, Anchor, ItaniumHeader, RefInfo,
                                       Run, ScanRange, Slot)
-from vtable_hunter.core.scan import (explicit_run, find_runs, itanium_header, msvc_locator, ref_queries, split_runs,
-                                     subtract_ranges)
+from vtable_hunter.core.scan import (excluded_section, explicit_run, find_runs, got_section, itanium_header,
+                                     msvc_locator, ref_queries, relro_section, split_runs, subtract_ranges)
 
 TEXT = 0x1000
 DATA_BASE = 0x4000
@@ -196,6 +196,56 @@ def test_split_runs_merges_header_references_and_caps():
         split_runs(runs, {}, {}, should_cancel=lambda: True)
 
 
+def test_the_table_cap_is_noted_only_when_it_leaves_something_out():
+    one = Run(DATA_BASE, DATA_BASE + 24, tuple(Slot(DATA_BASE + 8 * j, F[j], FUNC, F[j]) for j in range(3)))
+    notes = []
+    assert len(split_runs([one], {}, {}, max_tables=1, notes=notes)) == 1 and notes == []
+    later = Run(DATA_BASE + 0x100, DATA_BASE + 0x108, (Slot(DATA_BASE + 0x100, F[0], FUNC, F[0]),))
+    empty = Run(DATA_BASE + 0x200, DATA_BASE + 0x200, ())
+    assert len(split_runs([one, empty], {}, {}, max_tables=1, notes=notes)) == 1 and notes == []
+    assert len(split_runs(iter([one, later]), {}, {}, max_tables=1, notes=notes)) == 1
+    assert notes == ["stopped after 1 candidate tables (Maximum tables)"]
+    notes.clear()
+    refs = {DATA_BASE + 16: RefInfo(((0x1100, F[6]),))}
+    assert len(split_runs([one], refs, {}, max_tables=1, notes=notes)) == 1 and len(notes) == 1  # a second cut
+
+
+def _long_runs(count: int, length: int):
+    from array import array
+
+    from vtable_hunter.core.model import PackedSlots
+
+    runs = []
+    for number in range(count):
+        start = DATA_BASE + number * 0x100000
+        values = array("Q", (F[i % 16] for i in range(length)))
+        runs.append(Run(start, start + 8 * length, PackedSlots(start, 8, values, bytes(length))))
+    return runs
+
+
+def test_split_runs_polls_in_proportion_to_slots():
+    runs = _long_runs(2, 20000)
+    refs = {run.start + 8 * i: RefInfo(((0x1100, F[6]),)) for run in runs for i in range(40, 20000, 40)}
+    polls = []
+
+    def counting():
+        polls.append(1)
+        return False
+
+    tables = split_runs(runs, refs, {}, should_cancel=counting)
+    assert len(tables) == 2 * 500 and sum(len(t.slots) for t in tables) == 40000
+    assert len(polls) >= 2 * 2 * 20000 // 4096  # the cut loop and the Slot objects, not only once per 64 runs
+    polls.clear()
+
+    def third():
+        polls.append(1)
+        return len(polls) >= 3
+
+    with pytest.raises(AnalysisCancelled):
+        split_runs(runs[:1], refs, {}, should_cancel=third)  # stops inside the one run
+    assert len(polls) == 3
+
+
 def test_a_run_is_one_run_across_window_edges():
     values = [0] + [F[i % 16] for i in range(10)] + [0]
     for window in (8, 16, 24, 40):
@@ -243,6 +293,18 @@ def test_clip_notes_are_bounded(monkeypatch):
     assert [len(t.slots) for t in split_runs(runs[:1], {}, {}, max_slots=1)] == [1]
     with pytest.raises(ValueError):
         split_runs(runs, {}, {}, max_slots=0)
+
+
+def test_section_names():
+    for name in (".text", ".GOT", "__DATA_CONST.__got", ".debug_info", ".rela.dyn", ".note.gnu.build-id",
+                 ".init_array", "__TEXT.__stubs", "extern"):
+        assert excluded_section(name), name
+    for name in (".rdata", ".rodata", ".data.rel.ro", "__DATA_CONST.__const", ".data"):
+        assert not excluded_section(name), name
+    assert relro_section(".data.rel.ro.local") and relro_section("__DATA.__const")
+    assert relro_section("__AUTH_CONST.__auth_const")
+    assert not relro_section(".rodata") and not relro_section("__const_x")
+    assert got_section(".got.plt") and got_section("__DATA.__la_symbol_ptr") and not got_section(".rdata")
 
 
 def test_subtract_ranges():

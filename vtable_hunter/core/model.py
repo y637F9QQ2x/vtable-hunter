@@ -339,17 +339,25 @@ class CtorCall:
 
 @dataclass(frozen=True, slots=True)
 class ExistingType:
-    """What the view holds at a table: ``state`` is one of :data:`STATES`; ``type_name`` the referenced name."""
+    """What the view holds at a table: ``state`` is one of :data:`STATES`; ``type_name`` the referenced name.
+
+    ``recorded``: the class that the stored state of an earlier run names for
+    the table it typed at this very address.  It is given only with that
+    run's own type (:data:`STATE_OURS`) applied at this address, never with a
+    state taken from a data variable that covers the table or starts inside it.
+    """
 
     address: int
     state: str = STATE_NONE
     type_name: Tuple[str, ...] = ()
     members: int = 0
+    recorded: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.state not in STATES:
             raise ValueError(f"unknown state {self.state!r}")
         _components(self.type_name, "type_name")
+        _components(self.recorded, "recorded")
 
 
 @dataclass(frozen=True, slots=True)

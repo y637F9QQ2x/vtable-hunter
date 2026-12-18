@@ -78,6 +78,46 @@ def test_scan_ranges_by_semantics_and_names():
     assert (".data", DATA) in writable and (".writable_default", DATA) in writable and (".got", DATA) not in writable
 
 
+def test_rodata_in_an_executable_segment_is_data():
+    """No ``-z separate-code``: .rodata shares the R-X segment with .text; a typeinfo there is no code."""
+    import struct
+
+    text, rodata = 0x1000, 0x2000
+    functions = [text, text + 0x40, text + 0x80]
+    typeinfo = rodata + 0x100
+    group = rodata + 0x200
+    data = bytearray(0x2000)
+    struct.pack_into("<4Q", data, group - text, 0, typeinfo, functions[0], functions[1])
+    arch = bn.Architecture("x86_64", 8)
+    view = bn.BinaryView(bytes(data), start=text, arch=arch, platform=bn.Platform("linux-x86_64", arch),
+                         segments=[bn.Segment(text, 0x2000, RX)],
+                         sections=[bn.Section(".text", text, 0x1000, SEM.ReadOnlyCodeSectionSemantics),
+                                   bn.Section(".rodata", rodata, 0x1000, SEM.ReadOnlyDataSectionSemantics)])
+    for start in functions:
+        view.add_fake_function(start, 0x20)
+    view.add_code_ref(functions[2] + 4, group + 16, functions[2])
+    result = adapter.hunt_view(view)
+    assert result.abi == ITANIUM and [p.address for p in result.tables] == [group + 16]  # no decoy at group + 8
+    assert "Itanium header, offset-to-top 0 (+15)" in result.tables[0].evidence
+    cmap = adapter.code_map(view, adapter.view_symbols(view))
+    assert cmap.classify(typeinfo)[0] == "other" and cmap.classify(functions[0])[0] == "func"
+    assert cmap.classify(text + 0x800)[0] == CODE
+    image = adapter.image_from_view(view)
+    assert image.is_executable(text + 0x800) and not image.is_executable(typeinfo) and image.is_mapped(typeinfo)
+    # a section-less view keeps the segment flags
+    bare = bn.BinaryView(bytes(data), start=text, arch=arch, segments=[bn.Segment(text, 0x2000, RX)])
+    assert adapter.image_from_view(bare).is_executable(typeinfo)
+
+
+def test_data_sections_are_never_executable():
+    view = bn.BinaryView(b"\0" * 0x100, segments=[bn.Segment(0, 0x100, RX)],
+                         sections=[bn.Section(".text", 0, 0x40, SEM.ReadOnlyCodeSectionSemantics),
+                                   bn.Section(".data.rel.ro", 0x40, 0x20), bn.Section(".rodata", 0x80, 0x10,
+                                                                                    SEM.ReadOnlyDataSectionSemantics)])
+    assert adapter._data_spans(view) == [(0x40, 0x60), (0x80, 0x90)]
+    assert adapter._data_spans(bn.BinaryView(b"")) == []
+
+
 def test_scan_ranges_without_sections():
     view = bn.BinaryView(b"\0" * 0x300, start=0, segments=[bn.Segment(0, 0x100, RX), bn.Segment(0x100, 0x100, RW),
                                                            bn.Segment(0x200, 0x100, 0)])
@@ -398,6 +438,9 @@ def test_hunt_view_end_to_end_and_explicit_start():
     assert said and len(result.edges) == 1
     here = adapter.hunt_view(view, explicit_start=w["derived"])
     assert [p.address for p in here.tables] == [w["derived"]] and here.tables[0].status == APPLY
+    assert not any("Maximum tables" in note for note in here.notes)  # one table found is no cap hit
+    first = adapter.hunt_view(view, explicit_start=w["base"])  # the run goes on past the derived table's start
+    assert [p.address for p in first.tables] == [w["base"]] and not any("Maximum tables" in n for n in first.notes)
     with pytest.raises(ParseError):
         adapter.hunt_view(view, explicit_start=w["base"] - 8)
 
@@ -548,6 +591,126 @@ def test_an_unexpected_exception_reverts_everything_and_propagates():
         adapter.apply_plan(view, many, adapter.ApplyOptions(), progress=progress)
     assert calls and view.reverted == 1 and view.user_types == {} and view.data_vars == {}
     assert view.comments == {} and view.tags == [] and adapter.STATE_KEY not in view._metadata
+
+
+def _long_tables(count: int = 3, slots: int = 4096):
+    from vtable_hunter.core.model import HuntResult
+
+    plans = []
+    for number in range(count):
+        address = 0x100000 + 0x10000 * number
+        table_slots = tuple(Slot(address + 8 * i, 0x5000 + i, "extern", 0x5000 + i) for i in range(slots))
+        plans.append(TablePlan(address, address + 8 * slots, table_slots, APPLY, 80, (), (f"C{number}",),
+                               (f"C{number}", "VTable"), (f"C{number}",), tuple(f"m{i}" for i in range(slots)),
+                               address))
+    return HuntResult(tuple(plans), (), (), (), (), {}, (), 8, MSVC)
+
+
+def test_typing_long_tables_polls_by_slots():
+    result = _long_tables()
+    total = sum(len(plan.slots) for plan in result.tables)
+    polls = []
+
+    def counting():
+        polls.append(1)
+        return False
+
+    said = []
+    view = bn.BinaryView(b"\0" * 0x100)
+    summary = adapter.apply_plan(view, result, adapter.ApplyOptions(), cancelled=counting, progress=said.append)
+    assert summary.tables == 3 and not summary.cancelled
+    assert len(polls) >= total // 256  # every 256 slot types inside a table, and every 1024 in the table loop
+    assert [text for text in said if text.startswith("Typing")][:2] == ["Typing tables (0/3)", "Typing tables (1/3)"]
+    polls.clear()
+
+    def mid_table():
+        polls.append(1)
+        return len(polls) >= 5  # the fifth poll is inside the first table
+
+    view = bn.BinaryView(b"\0" * 0x100)
+    summary = adapter.apply_plan(view, result, adapter.ApplyOptions(), cancelled=mid_table)
+    assert summary.cancelled and summary.reverted and summary.tables == 0
+    assert view.user_types == {} and view.reverted == 1 and adapter.STATE_KEY not in view._metadata
+
+
+def test_every_apply_phase_reports_progress():
+    sc = Scenario(ITANIUM)
+    relro = sc.section(".data.rel.ro", CONST)
+    known = [sc.function() for _ in range(3)]
+    hidden = sc.function(discovered=False)
+    table = sc.table(relro, "F", known + [hidden])
+    sc.put(relro, [0])
+    sc.body([(STORE, 0, table)])
+    view = view_from_scenario(sc)
+    result = adapter.hunt_view(view)
+    assert result.functions_to_create and result.classes and result.function_names
+    said = []
+    adapter.apply_plan(view, result, adapter.ApplyOptions(), progress=said.append)
+    phases = [text.split(" (")[0] for text in said]
+    assert phases == ["Creating functions", "Defining classes", "Typing tables", "Naming functions", "Saving state"]
+    assert said[0] == "Creating functions (0/1)" and said[2] == "Typing tables (0/1)"
+
+
+def test_saving_the_state_reads_back_only_earlier_types(monkeypatch):
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc)
+    result = adapter.hunt_view(view)
+    saving = [False]
+    while_saving = []
+    loads = []
+    original_fingerprint, original_store, original_load = adapter._fingerprint, adapter._store_state, adapter.load_state
+
+    def fingerprint(type_obj):
+        if saving[0]:
+            while_saving.append(type_obj)
+        return original_fingerprint(type_obj)
+
+    def store(*args, **kwargs):
+        saving[0] = True
+        try:
+            return original_store(*args, **kwargs)
+        finally:
+            saving[0] = False
+
+    def load(bv):
+        loads.append(bv)
+        return original_load(bv)
+
+    monkeypatch.setattr(adapter, "_fingerprint", fingerprint)
+    monkeypatch.setattr(adapter, "_store_state", store)
+    monkeypatch.setattr(adapter, "load_state", load)
+    summary = adapter.apply_plan(view, result, adapter.ApplyOptions())
+    assert summary.types_defined + summary.classes_defined == 4
+    assert while_saving == [] and len(loads) == 1  # this run's types keep the fingerprint taken when defined
+    state = original_load(view)
+    assert len(state["types"]) == 4 and set(state["fingerprints"]) == set(state["types"])
+    # a later run reads back and checks the types of the earlier one
+    again = adapter.apply_plan(view, adapter.hunt_view(view), adapter.ApplyOptions())
+    assert again.tables == 0 and len(while_saving) == 4 and original_load(view)["types"] == state["types"]
+
+
+def test_a_cancel_while_saving_the_state_reverts_the_run():
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc)
+    names = [f"Old{i}" for i in range(600)]
+    for name in names:
+        view.define_user_type([name], struct_type((0, "x")))
+    prints = {name: adapter._fingerprint(view.get_type_by_name([name])) for name in names}
+    view._metadata[adapter.STATE_KEY] = {"version": 1, "tables": [], "types": names, "fingerprints": prints}
+    stored = dict(view._metadata[adapter.STATE_KEY])
+    before = dict(view.user_types)
+    result = adapter.hunt_view(view)
+    phase = [""]
+
+    def progress(text):
+        phase[0] = text
+
+    summary = adapter.apply_plan(view, result, adapter.ApplyOptions(), progress=progress,
+                                 cancelled=lambda: phase[0] == "Saving state (256/600)")
+    assert summary.cancelled and summary.reverted and view.user_types == before
+    assert view._metadata[adapter.STATE_KEY] == stored
+    finished = adapter.apply_plan(view, result, adapter.ApplyOptions(), progress=progress)
+    assert not finished.cancelled and len(adapter.load_state(view)["types"]) == 600 + 4
 
 
 def test_undo_fallback_without_transactions():
@@ -799,6 +962,70 @@ def test_tables_inside_typed_data_are_kept():
     adapter.apply_plan(ours, adapter.hunt_view(ours), adapter.ApplyOptions())
     inside = adapter.existing_types(ours, [w["base"] + 8], adapter.load_state(ours))
     assert inside[w["base"] + 8].state == STATE_OURS  # inside a table an earlier run typed
+
+
+def test_a_rerun_keeps_the_class_name_an_earlier_run_gave_and_neighbours_name_nothing():
+    from vtable_hunter.core.plan import build_plan
+    from vtable_hunter.core.model import HuntOptions
+
+    sc, w = msvc_pair()
+    view = view_from_scenario(sc)
+    view.define_user_type(["Foo", "VTable"], struct_type())
+    view.define_user_data_var(w["base"], ntr("Foo", "VTable"))  # a PDB-style empty type: filled as class Foo
+    first = adapter.hunt_view(view)
+    assert first.table_at(w["base"]).status == FILL and first.table_at(w["base"]).class_name == ("Foo",)
+    adapter.apply_plan(view, first, adapter.ApplyOptions())
+    state = adapter.load_state(view)
+    assert state["tables"][w["base"]][0] == "Foo" and "Foo::VTable" in state["types"]
+    again = adapter.hunt_view(view)
+    assert again.table_at(w["base"]).status == KEPT_OURS and again.table_at(w["base"]).class_name == ("Foo",)
+    assert again.table_at(w["derived"]).bases[0][0] == ("Foo",)
+    own = adapter.existing_types(view, [w["base"]], state)[w["base"]]
+    assert own.state == STATE_OURS and own.recorded == ("Foo",)
+    # a table inside the data variable of Foo::VTable, or one whose end covers its start, is kept but is not Foo,
+    # even when the stored state records class Foo at its own address
+    inner, before = w["base"] + 8, w["base"] - 8
+    state["tables"][inner] = state["tables"][before] = ("Foo", 2, 80)
+    found = adapter.existing_types(view, [inner, before], state, ends={before: w["base"] + 8})
+    for address in (inner, before):
+        assert found[address].state == STATE_OURS and found[address].type_name == ("Foo", "VTable"), address
+        assert found[address].recorded == (), address
+        tables = [Table(address, address + 16, (Slot(address, w["f0"], CODE, w["f0"]),
+                                                Slot(address + 8, w["f1"], CODE, w["f1"])), ".rdata")]
+        result = build_plan(tables, {address: (80, ())}, [], {}, found, {}, HuntOptions(MSVC))
+        assert result.tables[0].status == KEPT_OURS and result.tables[0].class_name == (f"class_{address:x}",)
+    # the stored class must match the type at the address
+    state["tables"][w["base"]] = ("Other", 3, 80)
+    assert adapter.existing_types(view, [w["base"]], state)[w["base"]].recorded == ("Other",)
+    assert adapter._state_class(("A<B::C>::D", 1, 1), ()) == ("A<B::C>", "D")
+    for entry in (None, (), (5, 1, 1), ("", 1, 1), ("A<", 1, 1), "Foo"):
+        assert adapter._state_class(entry, ("Foo", "VTable")) == (), entry
+    assert adapter.existing_types(view, [w["base"]], ["Foo::VTable"])[w["base"]].recorded == ()
+
+
+def test_a_base_vtable_type_on_a_derived_table_takes_no_class_name():
+    """The user typed Derived's vftable with Base::VTable; Base keeps its symbol's name and its functions."""
+    sc = Scenario(MSVC)
+    rdata = sc.section(".rdata", CONST)
+    f = [sc.function() for _ in range(4)]
+    sc.put(rdata, [0])
+    derived = sc.table(rdata, "Derived", [f[0], f[2], f[3]])
+    sc.put(rdata, [0])
+    base = sc.table(rdata, "Base", [f[0], f[1]], symbol="Base::`vftable'", raw_symbol="??_7Base@@6B@")
+    sc.put(rdata, [0])
+    base_ctor = sc.body([(STORE, 0, base)])
+    sc.body([(CALL, base_ctor, 0), (STORE, 0, derived)])
+    view = view_from_scenario(sc)
+    view.define_user_type(["Base", "VTable"], struct_type((0, "m0"), (8, "m1"), (16, "m2")))
+    view.define_user_data_var(derived, ntr("Base", "VTable"))
+    result = adapter.hunt_view(view)
+    kept, named = result.table_at(derived), result.table_at(base)
+    assert kept.status == KEPT_TYPED and kept.class_name == (f"class_{derived:x}",)
+    assert kept.bases[0][0] == ("Base",)
+    assert named.status == APPLY and named.class_name == ("Base",)
+    assert sorted(f.name for f in result.function_names) == ["Base::vfunc_0", "Base::vfunc_1"]
+    summary = adapter.apply_plan(view, result, adapter.ApplyOptions())
+    assert "Base" in summary.defined and not any(name.startswith("Base_") for name in summary.defined)
 
 
 def test_neighbour_lookups_survive_api_errors(monkeypatch):
