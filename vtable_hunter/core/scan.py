@@ -33,7 +33,7 @@ from .model import (CODE, ITANIUM, MAX_VPTR_OFFSET, Anchor, ItaniumHeader, Packe
 
 __all__ = ["EXCLUDED_SECTIONS", "GOT_SECTIONS", "MAX_HEADER_OFFSET", "MAX_RUN_SLOTS", "MAX_TABLE_SLOTS",
            "MAX_TOTAL_SLOTS", "excluded_section", "explicit_run", "find_runs", "got_section", "itanium_header",
-           "msvc_locator", "ref_queries", "relro_section", "split_runs", "subtract_ranges"]
+           "msvc_locator", "pointer_spans", "ref_queries", "relro_section", "split_runs", "subtract_ranges"]
 
 #: Largest ``|offset_to_top|`` accepted in an Itanium header.
 MAX_HEADER_OFFSET = MAX_VPTR_OFFSET
@@ -452,3 +452,23 @@ def split_runs(runs: Iterable[Run], refs: Mapping[int, RefInfo], anchors: Mappin
                 return tables
     clip_summary()
     return tables
+
+
+def pointer_spans(iat: Iterable[int], crt: Mapping[str, int], ptrsize: int) -> List[Tuple[int, int]]:
+    """The import address table slots ``iat`` (merged) and the CRT initializer tables ``crt`` bounds.
+
+    ``crt`` maps ``xc_a``, ``xc_z`` ... ``xt_z`` to the addresses of those
+    symbols; a pair whose end precedes its start, or lies more than 1 MiB
+    after it, is ignored.
+    """
+    spans: List[Tuple[int, int]] = []
+    for address in sorted(set(iat)):
+        if spans and address <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], address + ptrsize))
+        else:
+            spans.append((address, address + ptrsize))
+    for prefix in ("xc", "xi", "xp", "xt"):
+        first, last = crt.get(prefix + "_a"), crt.get(prefix + "_z")
+        if first is not None and last is not None and first <= last <= first + (1 << 20):
+            spans.append((first, last + ptrsize))
+    return spans

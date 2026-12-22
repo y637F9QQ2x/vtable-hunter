@@ -177,7 +177,8 @@ class VariableSourceType(enum.IntEnum):
 LOG: List[tuple] = []  # (level, text, logger)
 MESSAGES: List[tuple] = []  # (title, text, buttons, icon)
 REPORTS: List[tuple] = []  # (view or None, title, contents, plaintext)
-STATE: Dict[str, Any] = {"ui": False}
+STATE: Dict[str, Any] = {"ui": False, "save_path": None}
+SAVE_PROMPTS: List[tuple] = []  # (prompt, ext, default_name)
 
 
 def _reset_all() -> None:
@@ -185,6 +186,8 @@ def _reset_all() -> None:
     MESSAGES.clear()
     REPORTS.clear()
     STATE["ui"] = False
+    STATE["save_path"] = None
+    SAVE_PROMPTS.clear()
     PluginCommand.reset()
     Settings.reset()
 
@@ -393,6 +396,12 @@ def show_markdown_report(title: str, contents: str, plaintext: str = "") -> None
     REPORTS.append((None, title, contents, plaintext))
 
 
+def get_save_filename_input(prompt: str, ext: str = "", default_name: str = "") -> Optional[str]:
+    """The answer the test put in ``STATE["save_path"]`` (``None``: the dialog was cancelled)."""
+    SAVE_PROMPTS.append((prompt, ext, default_name))
+    return STATE["save_path"]
+
+
 # --------------------------------------------------------------------------- architectures
 
 
@@ -555,7 +564,7 @@ class Type:
             if not isinstance(param.type, Type):
                 raise TypeError("parameter types must be Types")
         return FunctionType(ret if ret is not None else VoidType(), parameters, calling_convention,
-                            bool(variable_arguments))
+                            bool(variable_arguments), stack_adjust=stack_adjust)
 
     @staticmethod
     def structure_type(structure: "StructureBuilder") -> "StructureType":
@@ -608,6 +617,8 @@ class FunctionParameter:
     def __init__(self, type: Any, name: str = "", location: Any = None, source: Any = None) -> None:
         self.type = type
         self.name = name
+        self.location = location
+        self.location_source = source if source is not None else ("custom" if location is not None else "default")
 
     def __repr__(self) -> str:
         return f"{self.type} {self.name}".strip()
@@ -617,17 +628,50 @@ class FunctionType(Type):
     type_class = TypeClass.FunctionTypeClass
 
     def __init__(self, return_value: Type, parameters: List[FunctionParameter],
-                 calling_convention: Optional[CallingConvention] = None, variable_arguments: bool = False) -> None:
+                 calling_convention: Optional[CallingConvention] = None, variable_arguments: bool = False, *,
+                 stack_adjust: Any = None, can_return: bool = True, pure: bool = False) -> None:
         params = ", ".join(repr(p) for p in parameters)
         super().__init__(0, f"{return_value.text} ({params})")
         self.return_value = return_value
         self._parameters = list(parameters)
         self.calling_convention = calling_convention
         self.has_variable_arguments = BoolWithConfidence(variable_arguments)
+        self.stack_adjustment = stack_adjust if stack_adjust is not None else 0
+        self.can_return = BoolWithConfidence(can_return)
+        self.pure = BoolWithConfidence(pure)
 
     @property
     def parameters(self) -> List[FunctionParameter]:
         return list(self._parameters)
+
+    def mutable_copy(self) -> "FunctionBuilder":
+        return FunctionBuilder(self)
+
+
+class FunctionBuilder:
+    """A mutable copy of a function type: every attribute is kept, the parameters can be replaced."""
+
+    type_class = TypeClass.FunctionTypeClass
+
+    def __init__(self, source: FunctionType) -> None:
+        self._source = source
+        self._parameters = list(source.parameters)
+
+    @property
+    def parameters(self) -> List[FunctionParameter]:
+        return list(self._parameters)
+
+    @parameters.setter
+    def parameters(self, params: List[FunctionParameter]) -> None:
+        if not all(isinstance(p, FunctionParameter) and isinstance(p.type, Type) for p in params):
+            raise ValueError("parameters are FunctionParameters with Types")
+        self._parameters = list(params)
+
+    def immutable_copy(self) -> FunctionType:
+        source = self._source
+        return FunctionType(source.return_value, self._parameters, source.calling_convention,
+                            source.has_variable_arguments.value, stack_adjust=source.stack_adjustment,
+                            can_return=source.can_return.value, pure=source.pure.value)
 
 
 class StructureMember:

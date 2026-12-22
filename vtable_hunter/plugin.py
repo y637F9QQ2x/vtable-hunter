@@ -19,9 +19,13 @@ import binaryninja as bn
 from . import bn_adapter as adapter
 from .core.errors import AnalysisCancelled, ParseError
 from .core.model import HuntResult
-from .core.report import markdown, plaintext
+from .core.report import csv_text, json_text, markdown, plaintext
 
-__all__ = ["COMMANDS", "HereTask", "HuntTask", "MENU", "Options", "SETTINGS", "SETTINGS_GROUP", "register"]
+__all__ = ["COMMANDS", "ExportTask", "HereTask", "HuntTask", "MENU", "Options", "SETTINGS", "SETTINGS_GROUP",
+           "register"]
+
+#: The file types Export VTable Report offers (a name ending in .json is written as JSON, anything else as CSV).
+EXPORT_FILTER = "CSV (*.csv);;JSON (*.json)"
 
 MENU = "VTable Hunter"
 SETTINGS_GROUP = "vtable_hunter"
@@ -337,6 +341,34 @@ class HereTask(_Task):
         self.completed = True
 
 
+class ExportTask(_Task):
+    """Find every table, as the preview does, and save the full result to ``path`` (CSV, or JSON for .json)."""
+
+    def __init__(self, bv, path: str, options: Optional[Options] = None) -> None:
+        super().__init__(bv, "exporting the virtual table report", options)
+        self.path = path
+        self.written = 0
+
+    def _run(self) -> None:
+        options = self.options
+        result = self.result = adapter.hunt_view(
+            self.bv, min_confidence=options.min_confidence, min_slots=options.min_slots,
+            max_tables=options.max_tables, scan_writable=options.scan_writable, progress=self._progress,
+            cancelled=self._cancelled)
+        text = json_text(result) if self.path.lower().endswith(".json") else csv_text(result)
+        self._progress("Writing the report")
+        try:
+            with open(self.path, "w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+        except OSError as exc:
+            _notify(f"Could not write {self.path}: {exc}", level="error")
+            return
+        self.written = len(result.tables)
+        _notify(f"Exported {len(result.tables)} candidate tables of {_file_name(self.bv)} to {self.path} "
+                "(nothing in the view was changed).")
+        self.completed = True
+
+
 # --------------------------------------------------------------------------- commands
 
 
@@ -380,6 +412,19 @@ def type_here(bv, address: int) -> Optional[HereTask]:
     return _launch(bv, HereTask(bv, address))  # type: ignore[return-value]
 
 
+def export_report(bv) -> Optional[ExportTask]:
+    """Command: ask for a file, then find every table and save all of them there (no change to the view)."""
+    if bv is None:
+        raise ValueError("Export VTable Report needs a view")
+    default = f"{_file_name(bv)}.vtables.csv"
+    path = bn.get_save_filename_input("Export the VTable Hunter report", EXPORT_FILTER, default)
+    if isinstance(path, bytes):
+        path = path.decode("utf-8", "replace")
+    if not path:
+        return None
+    return _launch(bv, ExportTask(bv, str(path)))  # type: ignore[return-value]
+
+
 def _has_view(bv) -> bool:
     return bv is not None
 
@@ -395,6 +440,9 @@ COMMANDS = (
      "Find C++ virtual tables without RTTI and type those at or above the minimum confidence", find_apply, _has_view),
     ("register_for_address", "Type VTable Here", "Type the virtual table that starts at this address",
      type_here, _has_address),
+    ("register", "Export VTable Report...",
+     "Find and score C++ virtual tables and save every table to a CSV or JSON file; no changes", export_report,
+     _has_view),
 )
 
 

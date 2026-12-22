@@ -17,6 +17,7 @@ EXPECTED_COMMANDS = {
     f"{MENU}\\Find VTables (Preview)": "view",
     f"{MENU}\\Find and Apply VTables": "view",
     f"{MENU}\\Type VTable Here": "address",
+    f"{MENU}\\Export VTable Report...": "view",
 }
 EXPECTED_SETTINGS = ("minConfidence", "minSlots", "scanWritable", "createFunctions", "nameFunctions", "commentTables",
                      "tagTables", "maxTables", "showReport")

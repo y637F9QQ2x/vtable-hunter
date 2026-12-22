@@ -11,16 +11,16 @@ import binaryninja as bn
 
 from .core.codemap import MAX_FUNCTIONS, CodeMap
 from .core.errors import AnalysisCancelled
-from .core.hunt import Hunter
+from .core.hunt import Hunter, choose_walk
 from .core.ilwalk import Walker
 from .core.memory import Extent, MemoryImage, Region, merge_spans, split_executable
 from .core.model import (CODE, CONST, DATA, FILL, FUNC, ITANIUM, MSVC, RAW, RELRO, STATE_EMPTY, STATE_NONE,
                          STATE_OURS, STATE_POINTER, STATE_STRUCT, STATE_USER, SYM_DATA, TYPE_ABSENT, TYPE_EMPTY,
                          TYPE_OTHER, TYPE_OURS, TYPE_STRUCT, CtorCall, ExistingType, HuntOptions, HuntResult, RefInfo,
-                         ScanRange, Symbol, Table, TablePlan, VptrStore)
-from .core.names import is_default_name, is_pure_virtual, split_scope
+                         ScanRange, Symbol, Table, TablePlan, VptrStore, decode_state)
+from .core.names import is_default_name, is_pure_virtual, split_scope, state_class as _state_class
 from .core.report import merge_comment, name_text
-from .core.scan import excluded_section, got_section, relro_section, subtract_ranges
+from .core.scan import excluded_section, got_section, pointer_spans, relro_section, subtract_ranges
 from .undo import _UndoState, _undo_group
 
 __all__ = [
@@ -431,23 +431,8 @@ def view_symbols(bv, *, cancelled: Cancelled = None, notes: Notes = None) -> Sym
 
 
 def excluded_spans(facts: SymbolFacts, ptrsize: int) -> List[Tuple[int, int]]:
-    """Spans that hold pointers but never tables: import address table slots and the CRT initializer tables.
-
-    The linker merges both into ``.rdata`` in PE files, where no section name
-    tells them apart; their symbols (an import address symbol on every IAT
-    slot, ``__xc_a`` to ``__xt_z`` from a PDB) do.
-    """
-    spans: List[Tuple[int, int]] = []
-    for address in sorted(set(facts.iat)):
-        if spans and address <= spans[-1][1]:
-            spans[-1] = (spans[-1][0], max(spans[-1][1], address + ptrsize))
-        else:
-            spans.append((address, address + ptrsize))
-    for prefix in ("xc", "xi", "xp", "xt"):
-        first, last = facts.crt.get(prefix + "_a"), facts.crt.get(prefix + "_z")
-        if first is not None and last is not None and first <= last <= first + (1 << 20):
-            spans.append((first, last + ptrsize))
-    return spans
+    """Spans that hold pointers but never tables: IAT slots and CRT initializer tables (merged into PE .rdata)."""
+    return pointer_spans(facts.iat, facts.crt, ptrsize)
 
 
 def code_map(bv, facts: SymbolFacts, *, progress: Progress = None, cancelled: Cancelled = None,
@@ -610,39 +595,52 @@ class _Loader:
         return found
 
 
-def _functions_to_walk(bv, tables: Sequence[Table], *, cancelled: Cancelled = None, notes: Notes = None) -> List[int]:
+def _functions_to_walk(bv, tables: Sequence[Table], *, cancelled: Cancelled = None, notes: Notes = None,
+                       by_table: Optional[Dict[int, Set[int]]] = None) -> List[int]:
+    """The functions that reference a table (also through the GOT), in address order; ``by_table``: per table."""
     starts: Set[int] = set()
     unread = 0
     for count, table in enumerate(tables):
         if not count % 256:
             _check_cancel(cancelled)
-        starts.update(function for _site, function in table.refs.code_sites if function)
+        found = {function for _site, function in table.refs.code_sites if function}
         for source in table.refs.got_sources:
             try:
                 for ref in bv.get_code_refs(source, None, max_items=MAX_REF_ITEMS):
                     func = getattr(ref, "function", None)
                     if func is not None:
-                        starts.add(func.start)
+                        found.add(func.start)
             except Exception as exc:
                 log("debug", f"references to the GOT entry {source:#x} not read: {exc}")
                 unread += 1
+        starts |= found
+        if by_table is not None and found:
+            by_table.setdefault(table.address, set()).update(found)
     if unread:
         _warn(notes, f"code references to {unread} GOT entries could not be read")
     return sorted(starts)
 
 
 def collect_facts(bv, tables: Sequence[Table], image: MemoryImage, *, progress: Progress = None,
-                  cancelled: Cancelled = None) -> Tuple[List[VptrStore], List[CtorCall], List[str]]:
-    """The vptr stores and calls in the Medium Level IL of every function that references a table."""
+                  cancelled: Cancelled = None,
+                  unread: Optional[Set[int]] = None) -> Tuple[List[VptrStore], List[CtorCall], List[str]]:
+    """The vptr stores and calls in the IL of the functions that reference a table (``unread``: see choose_walk)."""
     targets = {table.address for table in tables}
     got = _got_ranges(bv)
     loader = _Loader(bv, image, got)
     notes: List[str] = []
-    order = _functions_to_walk(bv, tables, cancelled=cancelled, notes=notes)
+    by_table: Dict[int, Set[int]] = {}
+    order = _functions_to_walk(bv, tables, cancelled=cancelled, notes=notes, by_table=by_table)
     if len(order) > MAX_WALK_FUNCTIONS:
+        _check_cancel(cancelled)
+        chosen, missed = choose_walk(order, by_table, MAX_WALK_FUNCTIONS)
         notes.append(f"only the first {MAX_WALK_FUNCTIONS} of {len(order)} functions that reference tables were "
-                     "read for vptr stores")
-        order = order[:MAX_WALK_FUNCTIONS]
+                     "read for vptr stores (one function per table first)")
+        if missed:
+            _warn(notes, f"{len(missed)} tables have no referencing function read (cap {MAX_WALK_FUNCTIONS})")
+            if unread is not None:
+                unread.update(missed)
+        order = chosen
     stores: List[VptrStore] = []
     calls: List[CtorCall] = []
     clipped = 0
@@ -880,14 +878,6 @@ def existing_types(bv, addresses: Iterable[int], state: Mapping[str, object], *,
     return out
 
 
-def _state_class(entry: object, type_name: Tuple[str, ...]) -> Tuple[str, ...]:
-    """The class of a stored ``(class, slots, confidence)`` entry as components; ``()`` when unreadable."""
-    text = entry[0] if isinstance(entry, (tuple, list)) and entry and isinstance(entry[0], str) else ""
-    if text and text == "::".join(type_name[:-1]):
-        return tuple(type_name[:-1])
-    return (split_scope(text) or ()) if text else ()
-
-
 def _existing_at(bv, address: int, var, ours: _Ownership, classes) -> ExistingType:
     if var is None:
         return ExistingType(address)
@@ -972,22 +962,10 @@ def load_state(bv) -> Dict[str, object]:
     if not found:
         return empty
     try:
-        if not isinstance(value, dict) or value.get("version") != STATE_VERSION or \
-                isinstance(value.get("version"), bool):
+        out = decode_state(value, STATE_VERSION, MAX_STATE_ENTRIES)
+        if out is None:
             log("debug", f"ignored the stored {STATE_KEY}: unknown version")
             return empty
-        tables: Dict[int, Tuple[str, int, int]] = {}
-        for item in list(value.get("tables") or [])[:MAX_STATE_ENTRIES]:
-            if isinstance(item, (list, tuple)) and len(item) == 4 and isinstance(item[0], int) and \
-                    not isinstance(item[0], bool) and isinstance(item[1], str) and \
-                    all(isinstance(v, int) and not isinstance(v, bool) for v in item[2:]):
-                tables[item[0]] = (item[1], item[2], item[3])
-        types = sorted({item for item in list(value.get("types") or [])[:MAX_STATE_ENTRIES] if isinstance(item, str)})
-        out: Dict[str, object] = {"tables": tables, "types": types}
-        prints = value.get("fingerprints")
-        if isinstance(prints, dict):
-            out["fingerprints"] = {name: digest for name, digest in list(prints.items())[:MAX_STATE_ENTRIES]
-                                   if isinstance(name, str) and isinstance(digest, str)}
         return out
     except Exception as exc:  # a corrupt value must never break a command
         log("debug", f"ignored the stored {STATE_KEY}: {exc}")
@@ -1067,14 +1045,15 @@ def hunt_view(bv, *, min_confidence: int = 60, min_slots: int = 2, max_tables: i
     refs = collect_refs(bv, hunter.ref_queries(), progress=progress, cancelled=cancelled, notes=ref_notes)
     hunter.notes.extend(ref_notes)
     tables = hunter.tables(refs)
-    stores, calls, fact_notes = collect_facts(bv, tables, image, progress=progress, cancelled=cancelled)
+    unread: Set[int] = set()
+    stores, calls, fact_notes = collect_facts(bv, tables, image, progress=progress, cancelled=cancelled, unread=unread)
     hunter.notes.extend(fact_notes)
     say("Reading the existing types")
     state = load_state(bv)
     known = existing_types(bv, set(hunter.store_targets()) | set(hunter.anchor_addresses()), state,
                            cancelled=cancelled, ends={table.address: table.end for table in tables})
     names = function_names(bv, hunter.slot_targets(), cancelled=cancelled)
-    return hunter.finish(stores, calls, known, names, type_state=type_state(bv, state))
+    return hunter.finish(stores, calls, known, names, type_state=type_state(bv, state), unread=frozenset(unread))
 
 
 # --------------------------------------------------------------------------- writing the plan
@@ -1171,7 +1150,11 @@ class _Types:
         return bn.FunctionParameter(self.pointer(self.reference(class_name)), "this")
 
     def slot(self, plan: TablePlan, index: int):
-        """A pointer to the slot function's own type with ``this`` typed as the class (generic when unknown)."""
+        """A pointer to the slot function's own type with ``this`` typed as the class (generic when unknown).
+
+        Only the parameters of a copy of the type change: stack adjustment,
+        can-return, pure and locations stay (``this`` keeps a custom location).
+        """
         slot = plan.slots[index]
         func = self.bv.get_function_at(slot.target) if slot.kind in (FUNC, CODE) else None
         function_type = getattr(func, "type", None) if func is not None else None
@@ -1179,12 +1162,14 @@ class _Types:
         if function_type is not None and _type_class(function_type) == bn.TypeClass.FunctionTypeClass:
             params = list(function_type.parameters)
             if params and not _points_to_named(params[0].type):
-                params[0] = this
+                params[0] = _this_like(this, params[0])
             elif not params:
                 params = [this]
-            variable = getattr(function_type.has_variable_arguments, "value", False)
-            built = bn.Type.function(function_type.return_value, params, function_type.calling_convention,
-                                     bool(variable))
+            built = _with_parameters(function_type, params)
+            if built is None:
+                variable = getattr(function_type.has_variable_arguments, "value", False)
+                built = bn.Type.function(function_type.return_value, params, function_type.calling_convention,
+                                         bool(variable))
         else:
             built = bn.Type.function(bn.Type.void(), [this], self.thiscall)
         return self.pointer(built)
@@ -1239,6 +1224,28 @@ class _Types:
         joined = "::".join(name)
         if digest and split_scope(joined) == tuple(name):  # later runs look it up from the text
             self.defined[joined] = digest
+
+
+def _this_like(this, old):
+    """``this`` at the custom location of the parameter ``old`` it replaces (else as it is)."""
+    location = getattr(old, "location", None)
+    try:
+        return this if location is None else bn.FunctionParameter(this.type, this.name, location,
+                                                                   getattr(old, "location_source", None))
+    except Exception as exc:
+        log("debug", f"the location of the first parameter was not kept: {exc}")
+        return this
+
+
+def _with_parameters(function_type, params):
+    """A copy of ``function_type`` with ``params`` (``None`` when it cannot be copied)."""
+    try:
+        builder = function_type.mutable_copy()
+        builder.parameters = params
+        return builder.immutable_copy()
+    except Exception as exc:
+        log("debug", f"the slot function type was not copied: {exc}")
+        return None
 
 
 def _points_to_named(type_obj) -> bool:

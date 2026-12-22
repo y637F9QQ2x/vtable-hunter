@@ -33,7 +33,8 @@ from .plan import TypeState, build_plan
 from .scan import MAX_RUN_SLOTS, MAX_TABLE_SLOTS, MAX_TOTAL_SLOTS, explicit_run, find_runs, itanium_header, ref_queries, split_runs
 from .score import score
 
-__all__ = ["Hunter", "MAX_SYMBOLS", "MAX_VBASE_SCAN", "MAX_VBASE_WORDS", "NO_FUNCTIONS_NOTE", "hunt", "hunt_at"]
+__all__ = ["Hunter", "MAX_SYMBOLS", "MAX_VBASE_SCAN", "MAX_VBASE_WORDS", "NO_FUNCTIONS_NOTE", "UNREAD_EVIDENCE", "choose_walk",
+           "hunt", "hunt_at"]
 
 #: Most symbols examined for anchors.
 MAX_SYMBOLS = 4_000_000
@@ -43,6 +44,8 @@ _SYMBOL_POLL = 8192
 MAX_VBASE_WORDS = 64
 #: Most such words read for all anchors of one search together.
 MAX_VBASE_SCAN = 1 << 20
+#: The first evidence of a table none of whose referencing functions was read (the walk cap).
+UNREAD_EVIDENCE = "constructors not read (walk cap): no vptr store evidence, so the score may be too low"
 NO_FUNCTIONS_NOTE = ("Binary Ninja has found no functions in this view yet; run VTable Hunter after the initial "
                      "analysis finishes.")
 
@@ -243,7 +246,13 @@ class Hunter:
     def finish(self, stores: Iterable[VptrStore] = (), calls: Iterable[CtorCall] = (),
                existing: Optional[Mapping[int, ExistingType]] = None,
                function_names: Optional[Mapping[int, str]] = None, *,
-               type_state: Optional[TypeState] = None) -> HuntResult:
+               type_state: Optional[TypeState] = None, unread: AbstractSet[int] = frozenset()) -> HuntResult:
+        """Infer the hierarchy, score every table and build the plan.
+
+        ``unread``: tables none of whose referencing functions had its IL read
+        (a work cap); their evidence says so first.
+        """
+        unread = frozenset(unread or ())
         tables = self.tables()
         self._check()
         self._say("Inferring the class hierarchy")
@@ -268,9 +277,12 @@ class Hunter:
         for count, table in enumerate(tables):
             if not count % 4096:
                 self._check()
-            scores[table.address] = score(table, by_table.get(table.address, ()), edge_tables,
-                                          existing.get(table.address), primary_objects=primary_objects,
-                                          ptrsize=size)
+            confidence, evidence = score(table, by_table.get(table.address, ()), edge_tables,
+                                         existing.get(table.address), primary_objects=primary_objects,
+                                         ptrsize=size)
+            if table.address in unread:
+                evidence = (UNREAD_EVIDENCE,) + evidence
+            scores[table.address] = (confidence, evidence)
         confirmed = set(by_table) | {t.address for t in tables if t.anchor is not None}
         confirmed |= {a for a, known in existing.items() if known.state == STATE_EMPTY and known.type_name}
         notes = list(self.notes) + list(hierarchy_notes)
@@ -290,6 +302,31 @@ class Hunter:
                           confirmed=frozenset(confirmed), type_state=type_state, ptrsize=size, stats=stats,
                           notes=notes, primary_tables=frozenset(s.table for s in stores if s.offset == 0),
                           should_cancel=self.should_cancel, progress=self.progress)
+
+
+def choose_walk(order: Sequence[int], by_table: Mapping[int, AbstractSet[int]],
+                cap: int) -> Tuple[List[int], List[int]]:
+    """``(functions to read, tables left without one)`` when at most ``cap`` of the functions ``order`` can be read.
+
+    Each table (in address order) whose referencing functions (``by_table``)
+    include none chosen so far gets its lowest one; the places left are
+    filled from ``order``.  The functions are returned in address order, and
+    the tables none of whose referencing functions was chosen are returned
+    too, so a table whose constructors were cut away is known as such.
+    """
+    chosen: Set[int] = set()
+    for address in sorted(by_table):
+        if len(chosen) >= cap:
+            break
+        functions = by_table[address]
+        if functions and not functions & chosen:
+            chosen.add(min(functions))
+    for start in order:
+        if len(chosen) >= cap:
+            break
+        chosen.add(start)
+    missed = sorted(address for address, functions in by_table.items() if functions and not functions & chosen)
+    return sorted(chosen), missed
 
 
 def hunt(image: MemoryImage, codemap: CodeMap, ranges: Sequence[ScanRange], symbols: Iterable[Symbol],

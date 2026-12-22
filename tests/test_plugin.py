@@ -212,12 +212,13 @@ def test_task_modes_are_checked():
 
 
 def test_commands_and_checks():
-    assert [c[1] for c in plugin.COMMANDS] == ["Find VTables (Preview)", "Find and Apply VTables", "Type VTable Here"]
+    assert [c[1] for c in plugin.COMMANDS] == ["Find VTables (Preview)", "Find and Apply VTables", "Type VTable Here",
+                                               "Export VTable Report..."]
     assert plugin._has_view(object()) and not plugin._has_view(None)
     assert plugin._has_address(object(), 4) and not plugin._has_address(object(), True)
     plugin.register()
     plugin.register()
-    assert len(bn.PluginCommand.registered) == 3
+    assert len(bn.PluginCommand.registered) == 4
 
 
 def test_a_settings_failure_does_not_lose_the_commands(monkeypatch):
@@ -227,6 +228,46 @@ def test_a_settings_failure_does_not_lose_the_commands(monkeypatch):
     bn.Settings.reset()
     monkeypatch.setattr(bn.Settings, "register_group", refuse)
     plugin.register()
-    assert len(bn.PluginCommand.registered) == 3 and plugin._REGISTERED
+    assert len(bn.PluginCommand.registered) == 4 and plugin._REGISTERED
     assert any("settings could not be registered (schema rejected)" in t for level, t, _g in bn.LOG if level == "warn")
     assert plugin.Options.from_settings() == plugin.Options()  # the defaults are used
+
+
+def test_export_saves_every_table_and_changes_nothing(tmp_path):
+    import csv
+    import json
+
+    sc, w = msvc_pair()
+    view = view_from_scenario(sc, filename="C:/samples/app.exe")
+    target = tmp_path / "out.csv"
+    bn.STATE["save_path"] = str(target)
+    task = plugin.export_report(view)
+    assert task.completed and task.written == 2 and view.mutations == [] and view.undo_groups == 0
+    assert bn.SAVE_PROMPTS[-1] == ("Export the VTable Hunter report", plugin.EXPORT_FILTER, "app.exe.vtables.csv")
+    rows = list(csv.reader(target.read_text(encoding="utf-8").splitlines()))
+    assert len(rows) == 3 and {r[0] for r in rows[1:]} == {f"{w['base']:#x}", f"{w['derived']:#x}"}
+    assert b"\r" not in target.read_bytes() and bn.REPORTS == []
+    assert any("Exported 2 candidate tables of app.exe" in t for _l, t, _g in bn.LOG)
+    as_json = tmp_path / "out.JSON"
+    bn.STATE["save_path"] = str(as_json).encode("utf-8")
+    assert plugin.export_report(view).completed
+    document = json.loads(as_json.read_text(encoding="utf-8"))
+    assert document["format"] == "vtable-hunter-report" and len(document["tables"]) == 2
+
+
+def test_export_cancelled_unwritable_or_without_a_view(tmp_path):
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc)
+    bn.STATE["save_path"] = None
+    assert plugin.export_report(view) is None and not plugin._RUNNING
+    bn.STATE["save_path"] = ""
+    assert plugin.export_report(view) is None
+    bn.STATE["save_path"] = str(tmp_path)  # a directory cannot be written as a file
+    bn.STATE["ui"] = True
+    task = plugin.export_report(view)
+    assert not task.completed and not plugin._RUNNING and "Could not write" in bn.MESSAGES[-1][1]
+    with pytest.raises(ValueError):
+        plugin.export_report(None)
+    plugin._RUNNING.add(plugin._view_key(view))
+    bn.STATE["save_path"] = str(tmp_path / "busy.csv")
+    assert plugin.export_report(view) is None and not (tmp_path / "busy.csv").exists()

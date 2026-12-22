@@ -367,3 +367,32 @@ def test_stores_far_outside_an_object_are_ignored():
     result = hunt(sc.image(), sc.codemap(), sc.ranges(), [], HuntOptions(MSVC), refs=refs, stores=stores + far,
                   calls=calls)
     assert result.stats["stores"] == len(stores) and result == run(sc)
+
+
+def test_tables_whose_constructors_were_not_read_say_so_first():
+    sc, w = msvc_pair()
+    refs, stores, calls = sc.facts()
+    hunter = Hunter(sc.image(), sc.codemap(), sc.ranges(), sc.core_symbols(), HuntOptions(MSVC))
+    hunter.tables(refs)
+    result = hunter.finish([], calls, unread=frozenset({w["derived"], 0xDEAD}))
+    plans = {p.address: p for p in result.tables}
+    assert plans[w["derived"]].evidence[0] == hunt_module.UNREAD_EVIDENCE
+    assert hunt_module.UNREAD_EVIDENCE not in plans[w["base"]].evidence
+    plain = Hunter(sc.image(), sc.codemap(), sc.ranges(), sc.core_symbols(), HuntOptions(MSVC))
+    plain.tables(refs)
+    again = plain.finish([], calls, unread=None)  # type: ignore[arg-type]
+    assert all(hunt_module.UNREAD_EVIDENCE not in p.evidence for p in again.tables)
+    assert [p.confidence for p in again.tables] == [p.confidence for p in result.tables]  # evidence only
+
+
+def test_choose_walk_reads_one_function_per_table_before_the_rest():
+    choose = hunt_module.choose_walk
+    by_table = {0x10: {3, 4}, 0x20: {4}, 0x30: {1}}
+    assert choose([1, 2, 3, 4], by_table, 2) == ([3, 4], [0x30])
+    assert choose([1, 2, 3, 4], by_table, 3) == ([1, 3, 4], [])
+    assert choose([1, 2, 3, 4], by_table, 4) == ([1, 2, 3, 4], [])
+    assert choose([3, 5], {0x10: {3}, 0x20: {3, 5}}, 1) == ([3], [])  # a shared function covers both tables
+    assert choose([1, 2, 3], {0x10: {3}, 0x20: set()}, 2) == ([1, 3], [])  # no referencing function: not missed
+    assert choose([1, 2], {0x10: {2}}, 0) == ([], [0x10])
+    # the old cut (lowest addresses first) would read 1 and 2 only and leave both tables without a function
+    assert choose([1, 2, 7, 9], {0x10: {7}, 0x20: {9}}, 2) == ([7, 9], [])

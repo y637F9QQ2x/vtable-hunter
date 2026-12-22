@@ -69,7 +69,7 @@ def _fake_params(func) -> List[str]:
 
 MODULE_FUNCTIONS = {
     "log.py": ["log_debug", "log_info", "log_warn", "log_error", "log_alert"],
-    "interaction.py": ["show_message_box", "show_markdown_report"],
+    "interaction.py": ["show_message_box", "show_markdown_report", "get_save_filename_input"],
     "__init__.py": ["core_ui_enabled"],
 }
 CLASS_METHODS = {
@@ -112,8 +112,10 @@ CLASS_ATTRIBUTES = {
     ("types.py", "StructureType"): ["members", "width"],
     ("types.py", "StructureMember"): ["type", "name", "offset"],
     ("types.py", "PointerType"): ["target"],
-    ("types.py", "FunctionType"): ["return_value", "parameters", "calling_convention", "has_variable_arguments"],
-    ("types.py", "FunctionParameter"): ["type", "name"],
+    ("types.py", "FunctionType"): ["return_value", "parameters", "calling_convention", "has_variable_arguments",
+                                   "stack_adjustment", "can_return", "pure", "mutable_copy"],
+    ("types.py", "FunctionBuilder"): ["parameters", "immutable_copy", "stack_adjustment", "can_return", "pure"],
+    ("types.py", "FunctionParameter"): ["type", "name", "location", "location_source"],
     ("types.py", "BoolWithConfidence"): ["value"],
     ("types.py", "NamedTypeReferenceType"): ["name"],
     ("architecture.py", "Architecture"): ["name", "address_size", "endianness", "instr_alignment",

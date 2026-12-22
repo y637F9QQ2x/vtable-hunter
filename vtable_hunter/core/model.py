@@ -15,7 +15,7 @@ __all__ = [
     "SLOT_KINDS", "STATE_EMPTY", "STATE_NONE", "STATE_OURS", "STATE_POINTER", "STATE_STRUCT", "STATE_USER", "STATES",
     "STATUSES", "SYM_DATA", "SYM_EXTERN", "SYM_FUNCTION", "SYM_IMPORT", "SYMBOL_KINDS", "ScanRange", "Slot", "Symbol",
     "TABLE_KINDS", "TOO_SHORT", "TYPE_ABSENT", "TYPE_EMPTY", "TYPE_OTHER", "TYPE_OURS", "TYPE_STRUCT", "Table",
-    "TablePlan", "VptrStore", "WRITING_STATUSES", "vptr_offset_ok",
+    "TablePlan", "VptrStore", "WRITING_STATUSES", "decode_state", "vptr_offset_ok",
 ]
 
 #: Largest vptr offset inside an object (a secondary vptr, a base passed to a constructor, an Itanium
@@ -470,3 +470,28 @@ class HuntResult:
     @property
     def writing(self) -> Tuple[TablePlan, ...]:
         return tuple(plan for plan in self.tables if plan.writes)
+
+
+def decode_state(value: object, version: int, max_entries: int) -> Optional[Dict[str, object]]:
+    """The per-view state as stored (``{"version", "tables", "types", "fingerprints"}``), checked entry by entry.
+
+    Returns ``{"tables": {address: (class, slots, confidence)}, "types":
+    [names]}`` plus ``"fingerprints": {name: digest}`` when stored, or
+    ``None`` when ``value`` is no state of ``version``.  Malformed entries are
+    skipped; at most ``max_entries`` of each kind are read.
+    """
+    if not isinstance(value, dict) or value.get("version") != version or isinstance(value.get("version"), bool):
+        return None
+    tables: Dict[int, Tuple[str, int, int]] = {}
+    for item in list(value.get("tables") or [])[:max_entries]:
+        if isinstance(item, (list, tuple)) and len(item) == 4 and isinstance(item[0], int) and \
+                not isinstance(item[0], bool) and isinstance(item[1], str) and \
+                all(isinstance(v, int) and not isinstance(v, bool) for v in item[2:]):
+            tables[item[0]] = (item[1], item[2], item[3])
+    types = sorted({item for item in list(value.get("types") or [])[:max_entries] if isinstance(item, str)})
+    out: Dict[str, object] = {"tables": tables, "types": types}
+    prints = value.get("fingerprints")
+    if isinstance(prints, dict):
+        out["fingerprints"] = {name: digest for name, digest in list(prints.items())[:max_entries]
+                               if isinstance(name, str) and isinstance(digest, str)}
+    return out

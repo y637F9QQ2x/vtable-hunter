@@ -38,7 +38,8 @@ struct class_140003a10 { struct class_140003a10::VTable* vtable; };
   weights (see [How tables are scored](#how-tables-are-scored)); the preview lists the
   evidence of every table.
 * **Types.** A `Class::VTable` structure with one function-pointer member per slot (the slot
-  function's own type, with its first parameter typed as `Class* this`), and a class
+  function's own type, with its first parameter typed as `Class* this` and its calling
+  convention, stack adjustment, no-return and pure flags and parameter locations kept), and a class
   structure with typed vptr members at offset 0 and at every secondary vptr offset.
   Anonymous classes are named `class_<address>`. A table that an earlier run typed keeps the
   class name that run recorded for it while that run's own `Class::VTable` type is still
@@ -94,6 +95,7 @@ time.
 | **Plugins > VTable Hunter > Find VTables (Preview)** | Finds and scores every table and shows the report; nothing in the view changes. |
 | **Plugins > VTable Hunter > Find and Apply VTables** | Finds every table and types those at or above the minimum confidence (status `apply` or `fill` in the report), then shows the report. All changes are one undo step; cancelling reverts them. |
 | **Plugins > VTable Hunter > Type VTable Here** | Types the table that starts at the current address, without a confidence threshold and from one slot on (undiscovered code included). Existing types with members are still kept. On an Itanium vtable group the cursor may also be on the offset-to-top slot. |
+| **Plugins > VTable Hunter > Export VTable Report...** | Asks for a file, finds and scores every table as the preview does, and saves all of them there: CSV (one row per table: address, end, class, type, slots, confidence, status, existing type, section, vptr offset, symbol, bases and evidence), or JSON when the name ends in `.json` (the same per table, plus the hierarchy edges, the notes and the statistics). The report lists at most 2000 tables and 2000 hierarchy edges; the export lists all of them. Nothing in the view changes. |
 
 Each table in the report has one status:
 
@@ -219,7 +221,9 @@ before applying.
   together; a run of more than 65536 code pointers is cut into several runs and a table keeps
   at most 4096 slots; one ranged reference query returns at most 4096 references (a busier
   range is split and asked again, so only a single slot with more references is cut); the IL
-  of at most 20000 functions is read, 100000 instructions, 256 calls and 4096 vptr stores per
+  of at most 20000 functions is read (past that, each table first gets one function that
+  references it, and a table none of whose functions was read says so first in its evidence:
+  its score lacks the vptr store evidence), 100000 instructions, 256 calls and 4096 vptr stores per
   function, 1048576 stores and as many calls in all; at most 1048576 virtual base and vcall
   offset words in front of `_ZTV` and `vtable for` symbols are read for all symbols together;
   the hierarchy's cycle checks read at most 33554432 base entries together (past that, an

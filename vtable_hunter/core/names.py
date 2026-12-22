@@ -14,7 +14,7 @@ from typing import Optional, Set, Tuple
 
 __all__ = [
     "MAX_COMPONENT_CHARS", "MAX_COMPONENTS", "MAX_SYMBOL_CHARS", "VTableName", "is_default_name", "is_pure_virtual",
-    "member_name", "parse_vtable_symbol", "sanitize_component", "short_member", "split_scope",
+    "member_name", "parse_vtable_symbol", "sanitize_component", "short_member", "split_scope", "state_class",
     "vtable_type_components",
 ]
 
@@ -371,3 +371,11 @@ def member_name(index: int, function_name: Optional[str], used: Set[str]) -> str
         candidate = f"{base}_{index}_{serial}"
     used.add(candidate)
     return candidate
+
+
+def state_class(entry: object, type_name: Tuple[str, ...]) -> Tuple[str, ...]:
+    """The class of a stored ``(class, slots, confidence)`` entry as components; ``()`` when unreadable."""
+    text = entry[0] if isinstance(entry, (tuple, list)) and entry and isinstance(entry[0], str) else ""
+    if text and text == "::".join(type_name[:-1]):
+        return tuple(type_name[:-1])
+    return (split_scope(text) or ()) if text else ()

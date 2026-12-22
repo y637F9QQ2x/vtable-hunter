@@ -4,16 +4,21 @@ Every name in a report comes from the binary, so it is clipped
 (``MAX_NAME_CHARS``) and escaped for Markdown (pipes, backticks, emphasis
 and link characters, angle brackets, newlines and control characters).
 Reports list at most ``MAX_ROWS`` tables and ``MAX_ROWS`` edges and say when
-more exist.
+more exist.  The exports (:func:`csv_text`, :func:`json_text`) list every
+table, edge and note.
 """
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 from .model import (APPLY, BELOW, FILL, KEPT_OURS, KEPT_TYPED, KEPT_USER, SHARED, TOO_SHORT, HuntResult, TablePlan)
 
-__all__ = ["COMMENT_PREFIX", "MAX_NAME_CHARS", "MAX_ROWS", "REPORT_TRUNCATED", "comment_lines", "markdown",
+__all__ = ["COMMENT_PREFIX", "CSV_COLUMNS", "EXPORT_FORMAT", "EXPORT_VERSION", "MAX_EXPORT_CHARS", "MAX_NAME_CHARS",
+           "MAX_ROWS", "REPORT_TRUNCATED", "comment_lines", "csv_text", "export_rows", "json_text", "markdown",
            "md_escape", "merge_comment", "name_text", "plaintext", "strip_comment", "summary_lines"]
 
 COMMENT_PREFIX = "[vtable-hunter]"
@@ -21,6 +26,15 @@ MAX_NAME_CHARS = 120
 MAX_ROWS = 2000
 MAX_COMMENT_LINE = 240
 REPORT_TRUNCATED = "more rows are not listed"
+#: The ``format`` and ``version`` of the JSON export.
+EXPORT_FORMAT = "vtable-hunter-report"
+EXPORT_VERSION = 1
+#: Longest text of one exported name or evidence item (names come from the binary).
+MAX_EXPORT_CHARS = 4096
+CSV_COLUMNS = ("address", "end", "class", "type", "slots", "confidence", "status", "existing", "section",
+               "vptr_offset", "anchor", "bases", "evidence")
+#: A CSV cell starting with one of these is a formula in spreadsheet programs.
+_FORMULA_START = ("=", "+", "-", "@")
 
 _STATUS_LABELS = (
     (APPLY, "to type (apply)"), (FILL, "to fill (empty *::VTable)"), (BELOW, "below the minimum confidence"),
@@ -197,3 +211,77 @@ def plaintext(result: HuntResult, title: str, applied: Sequence[Tuple[str, str]]
         if len(result.notes) > MAX_ROWS:
             out.append(f"  {len(result.notes) - MAX_ROWS} {REPORT_TRUNCATED}")
     return "\n".join(out) + "\n"
+
+
+# --------------------------------------------------------------------------- full exports
+
+
+def _text(value: object) -> str:
+    return _plain(value, MAX_EXPORT_CHARS)
+
+
+def _name(components: Sequence[str]) -> str:
+    return name_text(components, MAX_EXPORT_CHARS) if components else ""
+
+
+def export_rows(result: HuntResult) -> List[Dict[str, object]]:
+    """One record per table (every table, in the order of the report), with plain-text names."""
+    rows: List[Dict[str, object]] = []
+    for plan in result.tables:
+        rows.append({
+            "address": f"{plan.address:#x}",
+            "end": f"{plan.end:#x}",
+            "class": _name(plan.class_name),
+            "type": _name(plan.type_name),
+            "slots": len(plan.slots),
+            "confidence": plan.confidence,
+            "status": plan.status,
+            "existing": plan.existing,
+            "section": _text(plan.section),
+            "vptr_offset": plan.vptr_offset,
+            "anchor": _text(plan.anchor),
+            "bases": [{"class": _name(base), "offset": offset, "evidence": _text(evidence)}
+                      for base, offset, evidence in plan.bases],
+            "evidence": [_text(item) for item in plan.evidence],
+        })
+    return rows
+
+
+def _cell(value: object) -> object:
+    """A CSV cell: numbers as they are, text that a spreadsheet would run as a formula quoted with ``'``."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    text = str(value)
+    return "'" + text if text.startswith(_FORMULA_START) else text
+
+
+def csv_text(result: HuntResult) -> str:
+    """Every table as one CSV row (:data:`CSV_COLUMNS`; bases and evidence joined with ``; ``)."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(CSV_COLUMNS)
+    for plan, row in zip(result.tables, export_rows(result)):
+        row["bases"] = "; ".join(f"{_name(base)} +{offset:#x} ({_text(evidence)})"
+                                 for base, offset, evidence in plan.bases)
+        row["evidence"] = "; ".join(_text(item) for item in plan.evidence)
+        writer.writerow([_cell(row[column]) for column in CSV_COLUMNS])
+    return buffer.getvalue()
+
+
+def json_text(result: HuntResult) -> str:
+    """Every table, hierarchy edge and note, with the statistics, as one JSON document."""
+    classes = _class_of(result)
+    document = {
+        "format": EXPORT_FORMAT,
+        "version": EXPORT_VERSION,
+        "abi": result.abi,
+        "pointer_size": result.ptrsize,
+        "stats": {str(key): value for key, value in sorted(result.stats.items())},
+        "tables": export_rows(result),
+        "edges": [{"derived": f"{edge.derived:#x}", "derived_class": _name(classes.get(edge.derived, ())),
+                   "base": f"{edge.base:#x}", "base_class": _name(classes.get(edge.base, ())),
+                   "offset": edge.offset, "evidence": _text(edge.evidence), "support": edge.support}
+                  for edge in result.edges],
+        "notes": [_text(note) for note in result.notes],
+    }
+    return json.dumps(document, indent=2) + "\n"

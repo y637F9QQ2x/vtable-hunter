@@ -90,3 +90,47 @@ def test_merge_and_strip_keep_foreign_text():
     assert merge_comment(f"{COMMENT_PREFIX} x", []) == "" and merge_comment(None, []) == ""  # type: ignore[arg-type]
     assert strip_comment(None) == ""  # type: ignore[arg-type]
     assert len(merge_comment("", ["z" * 1000]).split(" ", 1)[1]) == 240
+
+
+def test_csv_export_lists_every_table_and_quotes_formulas():
+    import csv
+    import io
+
+    tables = [plan(0x100 * i) for i in range(1, report.MAX_ROWS + 3)]
+    tables.append(plan(0x900000, ("=cmd|' /C calc'!A0",), evidence=("+45 store", "x"),
+                       bases=((("@Base",), 8, "call"),)))
+    text = report.csv_text(result(tables))
+    rows = list(csv.reader(io.StringIO(text)))
+    assert tuple(rows[0]) == report.CSV_COLUMNS and len(rows) == len(tables) + 1
+    assert REPORT_TRUNCATED not in text and text.endswith("\n") and "\r" not in text
+    first = dict(zip(rows[0], rows[1]))
+    assert first["address"] == "0x100" and first["end"] == "0x110" and first["class"] == "A"
+    assert first["type"] == "A::VTable" and first["slots"] == "2" and first["confidence"] == "75"
+    assert first["status"] == APPLY and first["evidence"] == "store (+45)" and first["bases"] == ""
+    hostile = dict(zip(rows[0], rows[-1]))
+    assert hostile["class"].startswith("'=") and hostile["evidence"] == "'+45 store; x"
+    assert hostile["bases"] == "'@Base +0x8 (call)"
+    assert report.csv_text(result()) == ",".join(report.CSV_COLUMNS) + "\n"
+
+
+def test_json_export_lists_every_table_edge_and_note():
+    import json
+
+    tables = [plan(0x100, ("Base",)), plan(0x200, ("Derived",), bases=((("Base",), 0, "call\x00x"),))]
+    tables += [plan(0x1000 + 0x10 * i) for i in range(report.MAX_ROWS)]
+    edges = [Edge(0x200, 0x100, 0, "constructor/destructor call", 3, 2), Edge(0x300, 0x100, 8, "e", 1, 1)]
+    notes = [f"note {i}" for i in range(report.MAX_ROWS + 1)]
+    document = json.loads(report.json_text(result(tables, edges, notes)))
+    assert document["format"] == report.EXPORT_FORMAT and document["version"] == report.EXPORT_VERSION
+    assert document["abi"] == MSVC and document["pointer_size"] == 8 and document["stats"]["runs"] == 3
+    assert len(document["tables"]) == len(tables) and len(document["notes"]) == len(notes)
+    derived = document["tables"][1]
+    assert derived["address"] == "0x200" and derived["class"] == "Derived"
+    assert derived["bases"] == [{"class": "Base", "offset": 0, "evidence": "call x"}]
+    assert derived["evidence"] == ["store (+45)"] and derived["existing"] == "none" and derived["vptr_offset"] == 0
+    assert document["edges"][0] == {"derived": "0x200", "derived_class": "Derived", "base": "0x100",
+                                    "base_class": "Base", "offset": 0, "evidence": "constructor/destructor call",
+                                    "support": 2}
+    assert document["edges"][1]["derived_class"] == ""  # no table at that address
+    long_name = report.export_rows(result([plan(0x100, ("x" * 10_000,))]))[0]["class"]
+    assert len(long_name) == report.MAX_EXPORT_CHARS and long_name.endswith("...")
