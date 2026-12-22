@@ -177,6 +177,21 @@ def test_caps_cancellation_and_depth():
     assert walker([this], max_depth=64).walk([il(Op.MLIL_STORE, FUNC, 0, dest=var(this), src=deep)])[0]
 
 
+def test_calls_past_max_calls_are_counted_not_silently_dropped():
+    (this,) = regs(1)
+    calls = [il(Op.MLIL_CALL, FUNC, i, output=[], dest=const_ptr(CTOR), params=[var(this)]) for i in range(5)]
+    exact = walker([this], max_calls=5)
+    assert len(exact.walk(calls)[1]) == 5 and exact.calls_clipped == 0
+    capped = walker([this], max_calls=2)
+    _f, recorded, truncated = capped.walk(calls)
+    assert len(recorded) == 2 and capped.calls_clipped == 3 and not truncated and not capped.clipped
+    # an indirect call or one without arguments is never recorded, so it is not counted either
+    other = walker([this], max_calls=0)
+    other.walk([il(Op.MLIL_CALL, FUNC, 0, output=[], dest=var(this), params=[var(this)]),
+                il(Op.MLIL_CALL, FUNC, 1, output=[], dest=const_ptr(CTOR), params=[])])
+    assert other.calls_clipped == 0
+
+
 def test_helpers():
     broken = il(Op.MLIL_STORE, FUNC, 0)
     broken.broken = True

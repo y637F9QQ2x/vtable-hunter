@@ -181,6 +181,22 @@ def test_edge_and_note_caps(monkeypatch):
     assert len(notes) == 3 and notes[-1] == "2 more hierarchy notes are not listed"
 
 
+def test_evidence_dropped_at_max_edges_is_noted():
+    stores = [store(0x1000, 1, 0x100), store(0x2000, 2, 0x200), store(0x3000, 2, 0x400)]
+    calls = [call(0x2000, 0, 0x1000), call(0x3000, 0, 0x1000)]
+    edges, _g, notes = edges_of(stores, calls, max_edges=1)
+    assert len(edges) == 1
+    assert [n for n in notes if "stopped collecting hierarchy evidence" in n] == [
+        "stopped collecting hierarchy evidence after 1 candidate edges; at least 1 more pieces of evidence were "
+        "dropped"]
+    # more evidence for an edge already kept is not dropped, so nothing is noted; neither when the cap is not hit
+    again = calls + [call(0x2000, 0, 0x1000)]
+    _e, _g, notes = edges_of(stores, again[:1] + again[2:], max_edges=1)
+    assert not any("stopped collecting" in n for n in notes)
+    _e, _g, notes = edges_of(stores, calls, max_edges=2)
+    assert not any("stopped collecting" in n for n in notes)
+
+
 def test_unknown_tables_and_cancellation():
     stores = [store(0x1000, 0, 0x12345)]
     assert edges_of(stores, [])[0] == set()

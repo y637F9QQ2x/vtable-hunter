@@ -122,6 +122,17 @@ def test_caps_end_the_search_with_notes():
             runs_of(values, **bad)
 
 
+def test_exactly_max_runs_is_no_truncation():
+    notes = []
+    values = [F[0], 0, F[1], 0]
+    assert len(runs_of(values, max_runs=2, notes=notes)) == 2 and notes == []
+    notes = []
+    # a lone pointer to undiscovered code after the cap is dropped anyway, so nothing is left out
+    assert len(runs_of(values + [TEXT + 0x800, 0], max_runs=2, notes=notes)) == 2 and notes == []
+    notes = []
+    assert len(runs_of(values + [F[2]], max_runs=2, notes=notes)) == 2 and "stopped after 2 runs" in notes[0]
+
+
 def test_overlapping_ranges_are_searched_once_and_must_be_ranges():
     values = [F[0], F[1], 0]
     img = image(values)
@@ -154,6 +165,37 @@ def test_explicit_run():
             explicit_run(img, codemap(), address, abi=MSVC)
     with pytest.raises(TypeError):
         explicit_run(img, codemap(), True, abi=MSVC)
+
+
+def test_explicit_run_notes_a_table_clipped_at_max_slots():
+    img = image([F[0], F[1], F[2], 0, F[3], F[4]])
+    notes = []
+    run = explicit_run(img, codemap(), DATA_BASE, abi=MSVC, max_slots=2, notes=notes)
+    assert len(run.slots) == 2
+    assert notes == [f"the table at {DATA_BASE:#x} has more than 2 slots; only the first 2 are kept"]
+    for kwargs in (dict(max_slots=3), dict(max_slots=2, symbol_addresses=[DATA_BASE + 16])):
+        notes = []  # the table ends there (a null slot, a symbol): nothing was left out
+        explicit_run(img, codemap(), DATA_BASE, abi=MSVC, notes=notes, **kwargs)
+        assert notes == []
+    notes = []  # the region ends right after the last kept slot
+    explicit_run(img, codemap(), DATA_BASE + 32, abi=MSVC, max_slots=2, notes=notes)
+    assert notes == []
+    assert len(explicit_run(img, codemap(), DATA_BASE, abi=MSVC, max_slots=2).slots) == 2  # notes are optional
+
+
+def test_split_runs_counts_clipped_tables_on_every_return(monkeypatch):
+    from vtable_hunter.core import scan
+
+    monkeypatch.setattr(scan, "_MAX_CLIP_NOTES", 1)
+    runs = [Run(DATA_BASE + 0x100 * i, DATA_BASE + 0x100 * i + 24,
+                tuple(Slot(DATA_BASE + 0x100 * i + 8 * j, F[j], FUNC, F[j]) for j in range(3))) for i in range(4)]
+    notes = []
+    tables = split_runs(runs, {}, {}, max_slots=1, max_tables=3, notes=notes)
+    assert len(tables) == 3 and "stopped after 3 candidate tables" in notes[-2]
+    assert notes[-1] == "2 more tables were clipped"
+    notes = []
+    tables = split_runs(runs, {}, {}, max_slots=1, max_total_slots=3, notes=notes)
+    assert len(tables) == 3 and "memory budget" in notes[-2] and notes[-1].endswith("more tables were clipped")
 
 
 def test_ref_queries_include_the_header():

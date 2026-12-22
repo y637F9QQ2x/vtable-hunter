@@ -346,6 +346,19 @@ def test_maximum_tables_caps_the_runs_and_long_tables_are_clipped():
     assert [len(t.slots) for t in hunter.tables()] == [2, 2] and any("only the first 2" in n for n in hunter.notes)
 
 
+def test_type_vtable_here_notes_a_table_clipped_at_maximum_slots():
+    sc = Scenario(MSVC)
+    rdata = sc.section(".rdata", CONST)
+    start = sc.table(rdata, "T", [sc.function() for _ in range(3)])
+    sc.put(rdata, [0])
+    options = HuntOptions(MSVC, 0, 1, explicit_start=start, max_slots_per_table=2)
+    hunter = Hunter(sc.image(), sc.codemap(), sc.ranges(), [], options)
+    assert [len(r.slots) for r in hunter.runs()] == [2]
+    assert f"the table at {start:#x} has more than 2 slots; only the first 2 are kept" in hunter.notes
+    whole = Hunter(sc.image(), sc.codemap(), sc.ranges(), [], HuntOptions(MSVC, 0, 1, explicit_start=start))
+    assert [len(r.slots) for r in whole.runs()] == [3] and not any("more than" in n for n in whole.notes)
+
+
 def test_stores_far_outside_an_object_are_ignored():
     sc, w = msvc_pair()
     refs, stores, calls = sc.facts()

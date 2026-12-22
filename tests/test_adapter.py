@@ -752,7 +752,10 @@ def test_errors_are_counted_and_logged_once(monkeypatch):
     view.fail_types = None
     view.fail_metadata = True
     summary = adapter.apply_plan(view, result, adapter.ApplyOptions())
-    assert summary.tables == 2 and any("could not store" in t for level, t, _g in bn.LOG if level == "debug")
+    # a state that cannot be stored is a warning and is counted in the summary's Errors row (later runs would keep
+    # these types as foreign)
+    assert summary.tables == 2 and any("could not store" in t for level, t, _g in bn.LOG if level == "warn")
+    assert summary.errors == 1 and summary.rows()[-1][1] == "1"
 
 
 def test_safety_net_keeps_types_that_appeared_meanwhile():

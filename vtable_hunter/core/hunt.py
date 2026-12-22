@@ -123,7 +123,8 @@ class Hunter:
         options = self.options
         try:
             return explicit_run(self.image, self.codemap, start, abi=options.abi,
-                                symbol_addresses=self.symbol_addresses, max_slots=options.max_slots_per_table)
+                                symbol_addresses=self.symbol_addresses, max_slots=options.max_slots_per_table,
+                                notes=self.notes)
         except ParseError:
             if options.abi != ITANIUM:
                 raise
@@ -134,7 +135,8 @@ class Hunter:
             self.notes.append(f"{start:#x} is the start of an Itanium vtable group; its first slot is at {point:#x}")
             self.explicit_start = point
             return explicit_run(self.image, self.codemap, point, abi=options.abi,
-                                symbol_addresses=self.symbol_addresses, max_slots=options.max_slots_per_table)
+                                symbol_addresses=self.symbol_addresses, max_slots=options.max_slots_per_table,
+                                notes=self.notes)
 
     def anchors(self) -> Dict[int, Anchor]:
         """Virtual table symbols keyed by the address of the first slot they name."""

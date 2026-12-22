@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -22,6 +21,7 @@ from .core.model import (CODE, CONST, DATA, FILL, FUNC, ITANIUM, MSVC, RAW, RELR
 from .core.names import is_default_name, is_pure_virtual, split_scope
 from .core.report import merge_comment, name_text
 from .core.scan import excluded_section, got_section, relro_section, subtract_ranges
+from .undo import _UndoState, _undo_group
 
 __all__ = [
     "ApplyOptions", "ApplySummary", "LOGGER_NAME", "STATE_KEY", "STATE_VERSION", "TAG_ICON", "TAG_TYPE",
@@ -73,6 +73,7 @@ TYPING_POLL = 1024
 
 Progress = Optional[Callable[[str], None]]
 Cancelled = Optional[Callable[[], bool]]
+Notes = Optional[List[str]]
 
 #: The bounds of the MSVC CRT initializer and terminator tables (merged into .rdata by the linker).
 _CRT_BOUNDS = ("xc_a", "xc_z", "xi_a", "xi_z", "xp_a", "xp_z", "xt_a", "xt_z")
@@ -84,6 +85,12 @@ _CRT_BOUNDS = ("xc_a", "xc_z", "xi_a", "xi_z", "xp_a", "xp_z", "xt_a", "xt_z")
 def log(level: str, message: str) -> None:
     writer = {"debug": bn.log_debug, "info": bn.log_info, "warn": bn.log_warn, "error": bn.log_error}[level]
     writer(message, LOGGER_NAME)
+
+
+def _warn(notes: Notes, text: str) -> None:
+    log("warn", text)
+    if notes is not None:
+        notes.append(text)
 
 
 def ui_enabled() -> bool:
@@ -387,7 +394,7 @@ class SymbolFacts:
     crt: Dict[str, int] = field(default_factory=dict)
 
 
-def view_symbols(bv, *, cancelled: Cancelled = None) -> SymbolFacts:
+def view_symbols(bv, *, cancelled: Cancelled = None, notes: Notes = None) -> SymbolFacts:
     """Data symbols (anchors and run boundaries), import and extern names, local pure-virtual stubs, IAT slots."""
     facts = SymbolFacts()
     kinds = bn.SymbolType
@@ -395,7 +402,7 @@ def view_symbols(bv, *, cancelled: Cancelled = None) -> SymbolFacts:
         if not count % 8192:
             _check_cancel(cancelled)
         if count >= MAX_FUNCTIONS:
-            log("warn", f"only the first {MAX_FUNCTIONS} symbols are read")
+            _warn(notes, f"only the first {MAX_FUNCTIONS} symbols are read")
             break
         address = getattr(symbol, "address", None)
         if not isinstance(address, int):
@@ -443,7 +450,8 @@ def excluded_spans(facts: SymbolFacts, ptrsize: int) -> List[Tuple[int, int]]:
     return spans
 
 
-def code_map(bv, facts: SymbolFacts, *, progress: Progress = None, cancelled: Cancelled = None) -> CodeMap:
+def code_map(bv, facts: SymbolFacts, *, progress: Progress = None, cancelled: Cancelled = None,
+             notes: Notes = None) -> CodeMap:
     """Function starts and spans, executable segments, imports and pure-virtual stubs of the view."""
     starts: List[int] = []
     spans: List[Tuple[int, int]] = []
@@ -454,7 +462,7 @@ def code_map(bv, facts: SymbolFacts, *, progress: Progress = None, cancelled: Ca
             if progress is not None and count:
                 progress(f"Reading functions ({count})")
         if count >= MAX_FUNCTIONS:
-            log("warn", f"only the first {MAX_FUNCTIONS} functions are used")
+            _warn(notes, f"only the first {MAX_FUNCTIONS} functions are used")
             break
         start = func.start
         starts.append(start)
@@ -521,7 +529,7 @@ def collect_refs(bv, queries: Iterable[Tuple[int, int]], *, progress: Progress =
     via_got: Dict[int, Set[int]] = {}
     queries = list(queries)
     asked = 0
-    truncated = 0
+    truncated = unread = 0
     for count, (start, length) in enumerate(queries):
         if not count % 64:
             _check_cancel(cancelled)
@@ -541,6 +549,7 @@ def collect_refs(bv, queries: Iterable[Tuple[int, int]], *, progress: Progress =
                 raise
             except Exception as exc:  # one unreadable range must not stop the search
                 log("debug", f"references to {lo:#x} not read: {exc}")
+                unread += 1
                 continue
             if not full:
                 continue
@@ -552,6 +561,8 @@ def collect_refs(bv, queries: Iterable[Tuple[int, int]], *, progress: Progress =
     if truncated and notes is not None:
         notes.append(f"{truncated} table slots have more than {MAX_REF_ITEMS} references; only the first "
                      f"{MAX_REF_ITEMS} of each were read")
+    if unread:
+        _warn(notes, f"references to {unread} table slot ranges could not be read")
     out: Dict[int, RefInfo] = {}
     for address in set(code) | set(data):
         out[address] = RefInfo(tuple(sorted(code.get(address, ()))), tuple(sorted(data.get(address, ()))),
@@ -574,6 +585,7 @@ class _Loader:
         self.image = image
         self.got = got
         self.cache: Dict[int, Optional[int]] = {}
+        self.refused = 0
         self.format = struct.Struct(image.order + ("Q" if image.ptrsize == 8 else "I"))
 
     def load(self, address: int) -> Optional[int]:
@@ -587,6 +599,7 @@ class _Loader:
         if address in self.cache:
             return self.cache[address]
         if len(self.cache) >= MAX_ON_DEMAND:
+            self.refused += 1
             return None
         try:
             data = bytes(self.bv.read(address, image.ptrsize) or b"")
@@ -597,8 +610,9 @@ class _Loader:
         return found
 
 
-def _functions_to_walk(bv, tables: Sequence[Table], *, cancelled: Cancelled = None) -> List[int]:
+def _functions_to_walk(bv, tables: Sequence[Table], *, cancelled: Cancelled = None, notes: Notes = None) -> List[int]:
     starts: Set[int] = set()
+    unread = 0
     for count, table in enumerate(tables):
         if not count % 256:
             _check_cancel(cancelled)
@@ -611,6 +625,9 @@ def _functions_to_walk(bv, tables: Sequence[Table], *, cancelled: Cancelled = No
                         starts.add(func.start)
             except Exception as exc:
                 log("debug", f"references to the GOT entry {source:#x} not read: {exc}")
+                unread += 1
+    if unread:
+        _warn(notes, f"code references to {unread} GOT entries could not be read")
     return sorted(starts)
 
 
@@ -621,7 +638,7 @@ def collect_facts(bv, tables: Sequence[Table], image: MemoryImage, *, progress: 
     got = _got_ranges(bv)
     loader = _Loader(bv, image, got)
     notes: List[str] = []
-    order = _functions_to_walk(bv, tables, cancelled=cancelled)
+    order = _functions_to_walk(bv, tables, cancelled=cancelled, notes=notes)
     if len(order) > MAX_WALK_FUNCTIONS:
         notes.append(f"only the first {MAX_WALK_FUNCTIONS} of {len(order)} functions that reference tables were "
                      "read for vptr stores")
@@ -630,6 +647,7 @@ def collect_facts(bv, tables: Sequence[Table], image: MemoryImage, *, progress: 
     calls: List[CtorCall] = []
     clipped = 0
     crowded = 0
+    unreadable = calls_left = 0
     for count, start in enumerate(order):
         _check_cancel(cancelled)
         if progress is not None and not count % 64:
@@ -658,9 +676,11 @@ def collect_facts(bv, tables: Sequence[Table], image: MemoryImage, *, progress: 
             raise
         except Exception as exc:  # IL the core cannot describe: skip the function
             log("debug", f"the IL of {start:#x} was not read: {exc}")
+            unreadable += 1
             continue
         clipped += truncated
         crowded += walker.clipped
+        calls_left += walker.calls_clipped
         stores.extend(found[:MAX_STORES - len(stores)])
         calls.extend(called[:MAX_STORES - len(calls)])
     if clipped:
@@ -669,6 +689,12 @@ def collect_facts(bv, tables: Sequence[Table], image: MemoryImage, *, progress: 
     if crowded:
         notes.append(f"{crowded} functions store table addresses more than {MAX_STORES_PER_FUNCTION} times; only "
                      "the first stores were read")
+    if calls_left:
+        _warn(notes, f"at least {calls_left} calls past {MAX_CALLS_PER_FUNCTION} per function were not read")
+    if unreadable:
+        _warn(notes, f"the IL of {unreadable} functions could not be read")
+    if loader.refused:
+        _warn(notes, f"at least {loader.refused} IL loads were not read (cap {MAX_ON_DEMAND})")
     return stores, calls, notes
 
 
@@ -1016,9 +1042,9 @@ def hunt_view(bv, *, min_confidence: int = 60, min_slots: int = 2, max_tables: i
     say = progress or (lambda _text: None)
     notes: List[str] = []
     say("Reading symbols")
-    facts = view_symbols(bv, cancelled=cancelled)
+    facts = view_symbols(bv, cancelled=cancelled, notes=notes)
     say("Reading the code map")
-    codes = code_map(bv, facts, progress=progress, cancelled=cancelled)
+    codes = code_map(bv, facts, progress=progress, cancelled=cancelled, notes=notes)
     ptrsize = view_arch(bv)[0]
     abi = view_abi(bv, facts.msvc_names, facts.itanium_names)
     if explicit_start is not None:
@@ -1090,44 +1116,6 @@ class ApplySummary:
                 ("Comments", self.comments), ("Tags", self.tags),
                 (f"Errors (see the log; the first {MAX_LOGGED_ERRORS} are listed)", self.errors)]
         return [(label, str(value)) for label, value in rows]
-
-
-class _UndoState:
-    reverted = False
-
-
-@contextmanager
-def _undo_group(bv) -> Iterator[_UndoState]:
-    """One undo step; an exception inside reverts every change made in it (where the API allows)."""
-    state = _UndoState()
-    transaction = getattr(bv, "undoable_transaction", None)
-    if callable(transaction):
-        try:
-            with transaction():
-                yield state
-        except Exception:
-            state.reverted = True
-            raise
-        return
-    begin = getattr(bv, "begin_undo_actions", None)
-    token = begin() if callable(begin) else None
-    try:
-        yield state
-    except Exception:
-        revert = getattr(bv, "revert_undo_actions", None)
-        if callable(revert):
-            revert(token)
-            state.reverted = True
-        else:
-            _commit(bv, token)
-        raise
-    _commit(bv, token)
-
-
-def _commit(bv, token) -> None:
-    commit = getattr(bv, "commit_undo_actions", None)
-    if callable(commit):
-        commit(token)
 
 
 def _error(summary: ApplySummary, text: str) -> None:
@@ -1423,7 +1411,7 @@ def apply_plan(bv, result: HuntResult, options: ApplyOptions, *, progress: Progr
                 except AnalysisCancelled:
                     raise
                 except Exception as exc:
-                    log("debug", f"could not store {STATE_KEY}: {exc}")
+                    _error(summary, f"could not store {STATE_KEY}: {exc}")
             except AnalysisCancelled:
                 summary.cancelled = True
                 raise

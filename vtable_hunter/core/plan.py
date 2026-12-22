@@ -27,7 +27,8 @@ from .model import (APPLY, BELOW, CODE, FILL, FUNC, KEPT_OURS, KEPT_TYPED, KEPT_
                     STATE_OURS, STATE_STRUCT, STATE_USER, STATUSES, TOO_SHORT, TYPE_ABSENT, TYPE_EMPTY, TYPE_OTHER,
                     TYPE_OURS, TYPE_STRUCT, WRITING_STATUSES, ClassPlan, Edge, ExistingType, FunctionName, HuntOptions,
                     HuntResult, Table, TablePlan, vptr_offset_ok)
-from .names import MAX_COMPONENTS, is_default_name, member_name, sanitize_component, vtable_type_components
+from .names import (MAX_COMPONENT_CHARS, MAX_COMPONENTS, is_default_name, member_name, sanitize_component,
+                    vtable_type_components)
 from .report import comment_lines
 
 __all__ = ["MAX_FUNCTION_NAMES", "build_plan"]
@@ -185,7 +186,14 @@ def build_plan(tables: Sequence[Table], scores: Mapping[int, Tuple[int, Tuple[st
     def free_name(primary: int, name: Tuple[str, ...]) -> Tuple[str, ...]:
         """``name``, with an address suffix when it is taken; it is taken from then on."""
         if name in taken:
-            name = name[:-1] + (sanitize_component(f"{name[-1]}_{primary:x}", address=primary),)
+            stem = name[-1]
+            name = name[:-1] + (sanitize_component(f"{stem}_{primary:x}", address=primary),)
+            serial = 0
+            while name in taken:  # a symbol may already be called <name>_<address>; ends: taken is finite
+                serial += 1
+                tail = f"_{primary:x}_{serial}"  # kept whole (a clipped stem must not lose the serial)
+                name = name[:-1] + (sanitize_component(stem, MAX_COMPONENT_CHARS - len(tail), address=primary)
+                                    + tail,)
         taken.add(name)
         return name
 

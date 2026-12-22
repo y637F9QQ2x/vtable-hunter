@@ -248,11 +248,13 @@ def infer(tables: Mapping[int, Table], stores: Iterable[VptrStore], calls: Itera
 
     support: Dict[Tuple[int, int, int, str, int], Set[int]] = {}
     from_constructors: Dict[Tuple[int, int, int, str, int], Set[int]] = {}
+    refused = [0]  # pieces of evidence for a new candidate edge dropped after max_edges
 
     def add(derived: int, base: int, offset: int, evidence: str, strength: int, function: int,
             constructor: bool = False) -> None:
         key = (derived, base, offset, evidence, strength)
         if key not in support and len(support) >= max_edges:
+            refused[0] += 1
             return
         support.setdefault(key, set()).add(function)
         if constructor:
@@ -283,6 +285,9 @@ def infer(tables: Mapping[int, Table], stores: Iterable[VptrStore], calls: Itera
         _poll(should_cancel, count)
         if offset == 0:
             add(derived, base, 0, f"vptr overwrite ({reason})", 2, function)
+    if refused[0]:
+        notes.add(f"stopped collecting hierarchy evidence after {max_edges} candidate edges; at least "
+                  f"{refused[0]} more pieces of evidence were dropped")
 
     # secondary vptrs
     by_object: Dict[Tuple[int, int], Dict[int, int]] = {}

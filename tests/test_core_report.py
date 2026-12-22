@@ -68,7 +68,9 @@ def test_row_caps(monkeypatch):
     text = markdown(result(tables, edges, notes), "t")
     assert text.count(REPORT_TRUNCATED) == 3 and "3 more rows are not listed." in text
     plain = plaintext(result(tables, edges, notes), "t")
-    assert plain.count(REPORT_TRUNCATED) == 2
+    # the notes (where every cap is reported) say they were cut, as in the Markdown
+    assert plain.count(REPORT_TRUNCATED) == 3
+    assert plain.endswith(f"Notes:\n  note 0\n  note 1\n  2 {REPORT_TRUNCATED}\n")
 
 
 def test_comment_lines():

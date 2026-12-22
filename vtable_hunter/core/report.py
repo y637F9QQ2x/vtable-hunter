@@ -194,4 +194,6 @@ def plaintext(result: HuntResult, title: str, applied: Sequence[Tuple[str, str]]
             out.append(f"  {len(result.edges) - MAX_ROWS} {REPORT_TRUNCATED}")
     if result.notes:
         out += ["", "Notes:"] + [f"  {_plain(note, 300)}" for note in result.notes[:MAX_ROWS]]
+        if len(result.notes) > MAX_ROWS:
+            out.append(f"  {len(result.notes) - MAX_ROWS} {REPORT_TRUNCATED}")
     return "\n".join(out) + "\n"

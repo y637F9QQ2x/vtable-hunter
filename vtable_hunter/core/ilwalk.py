@@ -110,6 +110,8 @@ class Walker:
         self.local_stores: List[Tuple[object, VptrStore]] = []
         #: More stores than ``max_stores`` were found (the rest were not recorded).
         self.clipped = False
+        #: Direct calls with a first argument that were not read because ``max_calls`` were recorded already.
+        self.calls_clipped = 0
 
     # ------------------------------------------------------------------ roots
 
@@ -294,7 +296,9 @@ class Walker:
             elif op in CALLS:
                 callee = self.const(getattr(instr, "dest", None))
                 params = list(getattr(instr, "params", None) or [])
-                if callee is not None and params and len(calls) < self.max_calls:
+                if callee is not None and params and len(calls) >= self.max_calls:
+                    self.calls_clipped += 1
+                elif callee is not None and params:
                     base = self.address(params[0])
                     if base is not None:
                         root = base[0]

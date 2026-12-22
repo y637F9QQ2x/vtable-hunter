@@ -159,6 +159,24 @@ def test_names_are_sanitized_and_unique():
     assert plan([], stats={"runs": 7}).stats["runs"] == 7
 
 
+def test_an_address_suffixed_name_that_a_symbol_has_is_not_reused():
+    """Foo_300 (a symbol) and two Foo tables, one at 0x300: the second Foo must not become a second Foo_300."""
+    def anchored(address, name):
+        return table(address, [address + 1, address + 2], anchor=Anchor(address, "x", name, MSVC))
+
+    tables = [anchored(0x100, ("Foo_300",)), anchored(0x200, ("Foo",)), anchored(0x300, ("Foo",))]
+    result = plan(tables, edges=[], groups={}, primary_tables=frozenset({0x200, 0x300}))
+    names = {p.address: p.class_name for p in result.tables}
+    assert names[0x100] == ("Foo_300",) and names[0x200] == ("Foo",) and names[0x300] == ("Foo_300_1",)
+    assert len({c.name for c in result.classes}) == len(result.classes) == 3
+    # a clipped stem keeps the serial whole, so the names stay apart (and the loop ends)
+    long = "z" * 300
+    clipped = [anchored(0x100, (long,)), anchored(0x200, (long,)), anchored(0x300, (long,)),
+               anchored(0x400, (long,))]
+    names = [p.class_name for p in plan(clipped, primary_tables=frozenset({0x100, 0x200, 0x300, 0x400})).tables]
+    assert len(set(names)) == 4 and all(len(n[-1]) <= 256 for n in names)
+
+
 def test_for_base_tables_of_one_class_are_one_class():
     """PDB symbols ``Foo::`vftable'{for `A'}`` and ``{for `B'}`` without stores: one class, no guessed offsets."""
     first = Anchor(0x100, "??_7Foo@@6BA@@@", ("Foo",), MSVC, ("A",))

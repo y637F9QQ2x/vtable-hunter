@@ -191,10 +191,10 @@ class _Builder:
         size = self.image.ptrsize
         header = itanium_header(self.image, start) if self.abi == ITANIUM else None
         locator = msvc_locator(self.image, start) if self.abi != ITANIUM else 0
+        if len(self.runs) >= self.max_runs:  # only a run that is really left out makes the note
+            raise LimitError(f"stopped after {self.max_runs} runs of code pointers")
         slots = PackedSlots(start, size, array("Q", values), codes)
         self.runs.append(Run(start, start + len(values) * size, slots, self.section, self.kind, header, locator))
-        if len(self.runs) >= self.max_runs:
-            raise LimitError(f"stopped after {self.max_runs} runs of code pointers")
 
 
 def _clean_ranges(ranges: Iterable[ScanRange]) -> List[ScanRange]:
@@ -306,10 +306,12 @@ def subtract_ranges(ranges: Iterable[ScanRange], excluded: Iterable[Tuple[int, i
 
 
 def explicit_run(image: MemoryImage, codemap: CodeMap, start: int, *, abi: str, symbol_addresses: Iterable[int] = (),
-                 max_slots: int = 4096) -> Run:
+                 max_slots: int = 4096, notes: Optional[List[str]] = None) -> Run:
     """The run that starts exactly at ``start`` (Type VTable Here): undiscovered code is accepted from one slot.
 
-    Raises :class:`ParseError` when ``start`` holds no code pointer.
+    A table that goes on past ``max_slots`` keeps its first ``max_slots``
+    slots, with a note in ``notes``.  Raises :class:`ParseError` when
+    ``start`` holds no code pointer.
     """
     if not isinstance(start, int) or isinstance(start, bool):
         raise TypeError("the start is an int")
@@ -328,6 +330,9 @@ def explicit_run(image: MemoryImage, codemap: CodeMap, start: int, *, abi: str, 
         address += size
     if not slots:
         raise ParseError("no code pointer starts there", start)
+    if notes is not None and len(slots) >= max_slots and region is not None and address + size <= region.end \
+            and address not in symbols and codemap.classify(image.ptr(address))[0] in TABLE_KINDS:
+        notes.append(f"the table at {start:#x} has more than {max_slots} slots; only the first {max_slots} are kept")
     header = itanium_header(image, start) if abi == ITANIUM else None
     locator = msvc_locator(image, start) if abi != ITANIUM else 0
     name = region.name if region is not None else ""
@@ -379,6 +384,11 @@ def split_runs(runs: Iterable[Run], refs: Mapping[int, RefInfo], anchors: Mappin
         if should_cancel is not None and should_cancel():
             raise AnalysisCancelled("cancelled")
 
+    def clip_summary() -> None:
+        """The count of clipped tables past the listed ones (on every return path)."""
+        if notes is not None and clipped > _MAX_CLIP_NOTES:
+            notes.append(f"{clipped - _MAX_CLIP_NOTES} more tables were clipped")
+
     def more_after(position: int) -> bool:
         """A run with slots follows ``position`` (so a table cap leaves something out)."""
         return any(len(run_list[later].slots) for later in range(position + 1, len(run_list)))
@@ -417,6 +427,7 @@ def split_runs(runs: Iterable[Run], refs: Mapping[int, RefInfo], anchors: Mappin
                 if notes is not None:
                     notes.append(f"stopped after {len(tables)} candidate tables with {made} slots (the memory budget "
                                  "of one search)")
+                clip_summary()
                 return tables
             slots: List[Slot] = []
             for part in range(index, stop, _SPLIT_POLL):  # Slot objects are made in polled steps
@@ -437,7 +448,7 @@ def split_runs(runs: Iterable[Run], refs: Mapping[int, RefInfo], anchors: Mappin
                 # a note only when the cap leaves a table out: another cut of this run, or another run
                 if notes is not None and (number + 1 < len(cuts) or more_after(count)):
                     notes.append(f"stopped after {max_tables} candidate tables (Maximum tables)")
+                clip_summary()
                 return tables
-    if notes is not None and clipped > _MAX_CLIP_NOTES:
-        notes.append(f"{clipped - _MAX_CLIP_NOTES} more tables were clipped")
+    clip_summary()
     return tables
