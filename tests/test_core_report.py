@@ -148,3 +148,25 @@ def test_csv_export_keeps_the_notes_as_note_rows():
     assert [n["status"] for n in notes] == [report.NOTE_STATUS] * 2
     assert [n["evidence"] for n in notes] == [cap, "'-1 bad read"]  # plain text, formulas quoted
     assert all(value == "" for n in notes for column, value in n.items() if column not in ("status", "evidence"))
+
+
+def test_only_cap_or_unread_notes_may_miss_tables():
+    informational = [
+        "0x140001000 is the start of an Itanium vtable group; its first slot is at 0x140001010",
+        "the type Foo::Bar exists; the class structure is kept as it is",
+        "the table at 0x1000 has more than 2 slots; only the first 2 are kept",
+        "the table at 0x1000 has 9 slots; only the first 4 are kept",
+        "2 more tables were clipped",
+        "stopped naming functions after 50000",
+    ]
+    assert not report.notes_may_miss_tables(())
+    assert not report.notes_may_miss_tables(informational)
+    for cap in ("stopped after 1 candidate tables (Maximum tables)",
+                "only 0 of 4 functions that reference tables were read for vptr stores (one per table first, then "
+                "by address)",
+                "the code map was capped; some code pointers may be missed",
+                "the memory to search is larger than 0x100 bytes; the 0x20 bytes at 0x1000 are not searched",
+                "a note this version does not know",
+                "2 more tables were clipped and 3 tables were not read",
+                None):
+        assert report.notes_may_miss_tables(informational + [cap]), cap

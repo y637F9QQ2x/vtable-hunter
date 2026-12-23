@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import stat
 import tempfile
 import threading
 import traceback
@@ -21,7 +22,7 @@ import binaryninja as bn
 from . import bn_adapter as adapter
 from .core.errors import AnalysisCancelled, ParseError
 from .core.model import HuntResult
-from .core.report import csv_text, json_text, markdown, plaintext
+from .core.report import csv_text, json_text, markdown, notes_may_miss_tables, plaintext
 
 __all__ = ["COMMANDS", "ExportTask", "HereTask", "HuntTask", "MENU", "Options", "SETTINGS", "SETTINGS_GROUP",
            "register"]
@@ -366,10 +367,15 @@ class ExportTask(_Task):
             return
         self.written = len(result.tables)
         count = len(result.tables)
-        if result.notes:
-            # the notes say what was capped or could not be read, so more tables may exist than were found
+        noted = f"{len(result.notes)} note{'' if len(result.notes) == 1 else 's'}"
+        if notes_may_miss_tables(result.notes):
+            # a note says what was capped or could not be read, so more tables may exist than were found
             found = (f"at least {count} candidate tables of {_file_name(self.bv)} to {self.path} with "
-                     f"{len(result.notes)} notes (caps and unread data, listed in the file)")
+                     f"{noted} (caps and unread data, listed in the file)")
+        elif result.notes:
+            # informational notes only (a slot clip, a kept user type): the number of tables is exact
+            found = (f"{count} candidate tables of {_file_name(self.bv)} to {self.path} with {noted} "
+                     "(listed in the file)")
         else:
             found = f"{count} candidate tables of {_file_name(self.bv)} to {self.path}"
         _notify(f"Exported {found} (nothing in the view was changed).")
@@ -384,8 +390,31 @@ def _remove_own_partial(partial: str) -> None:
         pass
 
 
+#: Whether exported files get POSIX permission bits (not on Windows).
+_POSIX_MODES = os.name != "nt"
+
+
+def _report_mode(path: str) -> int:
+    """The permission bits for the report at ``path``: an existing file's, else ``0o666`` less the umask."""
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        pass
+    # the umask can only be read by setting it; the most restrictive value is set meanwhile, so a file another
+    # thread creates in that moment is never more open than it should be
+    mask = os.umask(0o077)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
 def _write_report(path: str, text: str) -> None:
-    """Write ``text`` to ``path`` through a new temporary file beside it, so a failed write keeps the old file."""
+    """Write ``text`` to ``path`` through a new temporary file beside it, so a failed write keeps the old file.
+
+    A symbolic link is written through (its target is replaced, not the
+    link), and on POSIX the file keeps the mode an existing file had, or a new
+    one gets ``0o666`` less the umask, as a plain ``open(path, "w")`` would.
+    """
+    path = os.path.realpath(path)
     fd, partial = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".partial",
                                    dir=os.path.dirname(path) or ".")
     opened = False
@@ -393,6 +422,8 @@ def _write_report(path: str, text: str) -> None:
         with open(fd, "w", encoding="utf-8", newline="") as handle:
             opened = True
             handle.write(text)
+        if _POSIX_MODES:  # mkstemp makes the file 0o600; Windows has only a read-only bit, left as it is
+            os.chmod(partial, _report_mode(path))
         os.replace(partial, path)
     except BaseException:
         if not opened:

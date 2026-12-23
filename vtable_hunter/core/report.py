@@ -13,13 +13,15 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 from .model import (APPLY, BELOW, FILL, KEPT_OURS, KEPT_TYPED, KEPT_USER, SHARED, TOO_SHORT, HuntResult, TablePlan)
 
 __all__ = ["COMMENT_PREFIX", "CSV_COLUMNS", "EXPORT_FORMAT", "EXPORT_VERSION", "MAX_EXPORT_CHARS", "MAX_NAME_CHARS",
            "MAX_ROWS", "NOTE_STATUS", "REPORT_TRUNCATED", "comment_lines", "csv_text", "export_rows", "json_text", "markdown",
-           "md_escape", "merge_comment", "name_text", "plaintext", "strip_comment", "summary_lines"]
+           "md_escape", "merge_comment", "name_text", "notes_may_miss_tables", "plaintext", "strip_comment",
+           "summary_lines"]
 
 COMMENT_PREFIX = "[vtable-hunter]"
 MAX_NAME_CHARS = 120
@@ -35,6 +37,15 @@ CSV_COLUMNS = ("address", "end", "class", "type", "slots", "confidence", "status
                "vptr_offset", "anchor", "bases", "evidence")
 #: The ``status`` of a CSV row that carries a note (a cap or a failed read) instead of a table.
 NOTE_STATUS = "note"
+#: Notes that only describe what was found, so the number of tables is exact (every other note may
+#: report a cap or unread data).  Each pattern matches one note text of scan.py, hunt.py or plan.py.
+_INFO_NOTES = tuple(re.compile(pattern, re.DOTALL) for pattern in (
+    r"0x[0-9a-f]+ is the start of an Itanium vtable group; its first slot is at 0x[0-9a-f]+",
+    r"the type .* exists; the class structure is kept as it is",
+    r"the table at 0x[0-9a-f]+ has (more than )?[0-9]+ slots; only the first [0-9]+ are kept",
+    r"[0-9]+ more tables were clipped",
+    r"stopped naming functions after [0-9]+",
+))
 #: A CSV cell starting with one of these is a formula in spreadsheet programs.
 _FORMULA_START = ("=", "+", "-", "@")
 
@@ -255,6 +266,15 @@ def _cell(value: object) -> object:
         return value
     text = str(value)
     return "'" + text if text.startswith(_FORMULA_START) else text
+
+
+def notes_may_miss_tables(notes: Iterable[object]) -> bool:
+    """Whether a note may report a cap or unread data (so more tables may exist than were found).
+
+    Notes that only describe a found table (a slot clip, an Itanium group
+    start, a kept user type, a naming cap) do not; an unknown note does.
+    """
+    return any(not (isinstance(note, str) and any(p.fullmatch(note) for p in _INFO_NOTES)) for note in notes)
 
 
 def csv_text(result: HuntResult) -> str:

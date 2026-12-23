@@ -337,3 +337,95 @@ def test_export_with_capped_work_keeps_the_notes_and_says_at_least(tmp_path, mon
     message = [t for _l, t, _g in bn.LOG if t.startswith("Exported")][-1]
     assert message.startswith("Exported at least 2 candidate tables of app.exe")
     assert f"with {len(task.result.notes)} notes" in message
+
+
+def test_export_with_only_informational_notes_gives_the_exact_count(tmp_path):
+    from test_adapter import struct_type
+
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc, filename="C:/samples/app.exe")
+    view.define_user_type(["class_140101008"], struct_type((0, "x")))  # the class type the base table maps to
+    target = tmp_path / "out.csv"
+    bn.STATE["save_path"] = str(target)
+    task = plugin.export_report(view)
+    assert task.completed and task.written == 2
+    assert task.result.notes == ("the type class_140101008 exists; the class structure is kept as it is",)
+    message = [t for _l, t, _g in bn.LOG if t.startswith("Exported")][-1]
+    assert message == (f"Exported 2 candidate tables of app.exe to {target} with 1 note (listed in the file) "
+                       "(nothing in the view was changed).")
+
+
+def test_export_keeps_the_mode_of_the_file_or_uses_the_umask(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc, filename="C:/samples/app.exe")
+    modes = []
+    masks = []
+    real_chmod = os.chmod
+
+    def chmod(path, mode):
+        modes.append((os.path.basename(path).endswith(".partial"), mode))
+        real_chmod(path, mode | stat.S_IWRITE)  # Windows knows only the read-only bit: keep the file writable
+
+    def umask(mask):
+        masks.append(mask)
+        return 0o027
+
+    monkeypatch.setattr(plugin, "_POSIX_MODES", True)
+    monkeypatch.setattr(os, "chmod", chmod)
+    monkeypatch.setattr(os, "umask", umask)
+    target = tmp_path / "new.csv"
+    bn.STATE["save_path"] = str(target)
+    assert plugin.export_report(view).completed and target.read_bytes().startswith(b"address,")
+    assert modes == [(True, 0o666 & ~0o027)] and masks == [0o077, 0o027]  # the umask is read and put back
+    existing_mode = stat.S_IMODE(os.stat(target).st_mode)
+    assert plugin.export_report(view).completed
+    assert modes[1:] == [(True, existing_mode)] and len(masks) == 2  # an existing file keeps its mode
+    monkeypatch.setattr(plugin, "_POSIX_MODES", False)
+    assert plugin.export_report(view).completed and len(modes) == 2  # Windows: no chmod
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="POSIX permission bits")
+def test_export_on_posix_keeps_permission_bits(tmp_path):
+    import os
+    import stat
+
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc, filename="C:/samples/app.exe")
+    shared = tmp_path / "shared.csv"
+    shared.write_text("old\n")
+    os.chmod(shared, 0o644)
+    bn.STATE["save_path"] = str(shared)
+    assert plugin.export_report(view).completed
+    assert stat.S_IMODE(os.stat(shared).st_mode) == 0o644 and shared.read_bytes().startswith(b"address,")
+    mask = os.umask(0o022)
+    try:
+        fresh = tmp_path / "fresh.csv"
+        bn.STATE["save_path"] = str(fresh)
+        assert plugin.export_report(view).completed
+        assert stat.S_IMODE(os.stat(fresh).st_mode) == 0o644
+    finally:
+        os.umask(mask)
+
+
+def test_export_writes_through_a_symbolic_link(tmp_path):
+    import os
+
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc, filename="C:/samples/app.exe")
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    real = folder / "report.csv"
+    real.write_bytes(b"old\n")
+    link = tmp_path / "link.csv"
+    try:
+        os.symlink(real, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links cannot be created here")
+    bn.STATE["save_path"] = str(link)
+    assert plugin.export_report(view).completed
+    assert link.is_symlink() and real.read_bytes().startswith(b"address,")
+    assert sorted(p.name for p in folder.iterdir()) == ["report.csv"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["link.csv", "shared"]
