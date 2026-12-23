@@ -84,7 +84,7 @@ def test_the_walk_cap_reads_one_function_per_table_first(monkeypatch):
     monkeypatch.setattr(adapter, "MAX_WALK_FUNCTIONS", len(by_table))
     unread = set()
     stores, _c, notes = adapter.collect_facts(view, tables, image, unread=unread)
-    assert unread == set() and "one function per table first" in notes[0]
+    assert unread == set() and "(one per table first, then by address)" in notes[0]
     assert {s.table for s in stores} == {s.table for s in full}  # every table still has a store read
     monkeypatch.setattr(adapter, "MAX_WALK_FUNCTIONS", 1)
     unread = set()

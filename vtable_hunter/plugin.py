@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import functools
 import json
+import os
+import tempfile
 import threading
 import traceback
 from dataclasses import dataclass
@@ -358,15 +360,48 @@ class ExportTask(_Task):
         text = json_text(result) if self.path.lower().endswith(".json") else csv_text(result)
         self._progress("Writing the report")
         try:
-            with open(self.path, "w", encoding="utf-8", newline="") as handle:
-                handle.write(text)
+            _write_report(self.path, text)
         except OSError as exc:
             _notify(f"Could not write {self.path}: {exc}", level="error")
             return
         self.written = len(result.tables)
-        _notify(f"Exported {len(result.tables)} candidate tables of {_file_name(self.bv)} to {self.path} "
-                "(nothing in the view was changed).")
+        count = len(result.tables)
+        if result.notes:
+            # the notes say what was capped or could not be read, so more tables may exist than were found
+            found = (f"at least {count} candidate tables of {_file_name(self.bv)} to {self.path} with "
+                     f"{len(result.notes)} notes (caps and unread data, listed in the file)")
+        else:
+            found = f"{count} candidate tables of {_file_name(self.bv)} to {self.path}"
+        _notify(f"Exported {found} (nothing in the view was changed).")
         self.completed = True
+
+
+def _remove_own_partial(partial: str) -> None:
+    """Delete ``partial``, the temporary file :func:`_write_report` created itself (never the user's file)."""
+    try:
+        os.remove(partial)
+    except OSError:
+        pass
+
+
+def _write_report(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` through a new temporary file beside it, so a failed write keeps the old file."""
+    fd, partial = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".partial",
+                                   dir=os.path.dirname(path) or ".")
+    opened = False
+    try:
+        with open(fd, "w", encoding="utf-8", newline="") as handle:
+            opened = True
+            handle.write(text)
+        os.replace(partial, path)
+    except BaseException:
+        if not opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _remove_own_partial(partial)
+        raise
 
 
 # --------------------------------------------------------------------------- commands

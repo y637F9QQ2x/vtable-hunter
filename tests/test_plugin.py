@@ -271,3 +271,69 @@ def test_export_cancelled_unwritable_or_without_a_view(tmp_path):
     plugin._RUNNING.add(plugin._view_key(view))
     bn.STATE["save_path"] = str(tmp_path / "busy.csv")
     assert plugin.export_report(view) is None and not (tmp_path / "busy.csv").exists()
+
+
+def test_export_failure_keeps_the_previous_file_and_leaves_no_partial_file(tmp_path, monkeypatch):
+    import builtins
+
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc, filename="C:/samples/app.exe")
+    target = tmp_path / "out.csv"
+    target.write_bytes(b"previous report\n")
+    bn.STATE["save_path"] = str(target)
+    real_open = builtins.open
+
+    class FullDisk:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def write(self, text):
+            self.handle.write(text[:7])
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(plugin, "open", lambda *a, **k: FullDisk(real_open(*a, **k)), raising=False)
+    task = plugin.export_report(view)
+    assert not task.completed and task.written == 0 and not plugin._RUNNING
+    assert any("Could not write" in t and "No space left" in t for _l, t, _g in bn.LOG)
+    assert target.read_bytes() == b"previous report\n" and sorted(p.name for p in tmp_path.iterdir()) == ["out.csv"]
+
+    def refuse(*args, **kwargs):
+        raise OSError(13, "refused")
+
+    monkeypatch.setattr(plugin, "open", refuse, raising=False)  # the temporary file cannot even be opened
+    assert not plugin.export_report(view).completed
+    assert target.read_bytes() == b"previous report\n" and sorted(p.name for p in tmp_path.iterdir()) == ["out.csv"]
+    monkeypatch.undo()
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    bn.STATE["save_path"] = str(folder)  # the rename onto a folder fails
+    assert not plugin.export_report(view).completed
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["folder", "out.csv"] and not any(folder.iterdir())
+    bn.STATE["save_path"] = str(target)
+    assert plugin.export_report(view).completed and target.read_bytes().startswith(b"address,end,class")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["folder", "out.csv"]
+
+
+def test_export_with_capped_work_keeps_the_notes_and_says_at_least(tmp_path, monkeypatch):
+    import csv
+
+    sc, _w = msvc_pair()
+    view = view_from_scenario(sc, filename="C:/samples/app.exe")
+    target = tmp_path / "out.csv"
+    bn.STATE["save_path"] = str(target)
+    monkeypatch.setattr(adapter, "MAX_WALK_FUNCTIONS", 0)
+    task = plugin.export_report(view)
+    assert task.completed and task.written == 2 and task.result.notes
+    rows = list(csv.reader(target.read_text(encoding="utf-8").splitlines()))
+    notes = [dict(zip(rows[0], row)) for row in rows[1:] if row[rows[0].index("status")] == "note"]
+    assert len(notes) == len(task.result.notes) and len(rows) == 3 + len(notes)
+    assert any(n["evidence"].startswith("only 0 of ") for n in notes)
+    message = [t for _l, t, _g in bn.LOG if t.startswith("Exported")][-1]
+    assert message.startswith("Exported at least 2 candidate tables of app.exe")
+    assert f"with {len(task.result.notes)} notes" in message

@@ -134,3 +134,17 @@ def test_json_export_lists_every_table_edge_and_note():
     assert document["edges"][1]["derived_class"] == ""  # no table at that address
     long_name = report.export_rows(result([plan(0x100, ("x" * 10_000,))]))[0]["class"]
     assert len(long_name) == report.MAX_EXPORT_CHARS and long_name.endswith("...")
+
+
+def test_csv_export_keeps_the_notes_as_note_rows():
+    import csv
+    import io
+
+    cap = "stopped after 1 candidate tables (Maximum tables)"
+    text = report.csv_text(result([plan(0x100)], notes=[cap, "-1 bad\x00read"]))
+    rows = list(csv.reader(io.StringIO(text)))
+    assert len(rows) == 4 and rows[1][0] == "0x100"
+    notes = [dict(zip(rows[0], row)) for row in rows[2:]]
+    assert [n["status"] for n in notes] == [report.NOTE_STATUS] * 2
+    assert [n["evidence"] for n in notes] == [cap, "'-1 bad read"]  # plain text, formulas quoted
+    assert all(value == "" for n in notes for column, value in n.items() if column not in ("status", "evidence"))

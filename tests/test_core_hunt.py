@@ -396,3 +396,24 @@ def test_choose_walk_reads_one_function_per_table_before_the_rest():
     assert choose([1, 2], {0x10: {2}}, 0) == ([], [0x10])
     # the old cut (lowest addresses first) would read 1 and 2 only and leave both tables without a function
     assert choose([1, 2, 7, 9], {0x10: {7}, 0x20: {9}}, 2) == ([7, 9], [])
+
+
+def test_unread_evidence_only_where_no_store_reached_the_table():
+    sc, w = msvc_pair()
+    refs, stores, calls = sc.facts()
+    assert any(s.table == w["derived"] for s in stores)
+    hunter = Hunter(sc.image(), sc.codemap(), sc.ranges(), sc.core_symbols(), HuntOptions(MSVC))
+    hunter.tables(refs)
+    result = hunter.finish(stores, calls, unread=frozenset({w["derived"]}))
+    plans = {p.address: p for p in result.tables}
+    assert all(hunt_module.UNREAD_EVIDENCE not in p.evidence for p in result.tables)
+    assert plans[w["derived"]].evidence == run(sc).tables[[p.address for p in run(sc).tables].index(w["derived"])].evidence
+
+
+def test_unread_evidence_fits_one_comment_evidence_item():
+    from vtable_hunter.core import report
+
+    assert len(hunt_module.UNREAD_EVIDENCE) <= 80
+    assert hunt_module.UNREAD_EVIDENCE.isascii()
+    item = report._plain(hunt_module.UNREAD_EVIDENCE, 80)
+    assert item == hunt_module.UNREAD_EVIDENCE  # not clipped in the binary comment

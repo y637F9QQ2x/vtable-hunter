@@ -115,12 +115,33 @@ DANGEROUS_OS = {"system", "popen", "startfile", "remove", "unlink"}
 DANGEROUS_OS_PREFIXES = ("spawn", "exec", "posix_spawn", "fork")
 
 
+#: The one deletion: plugin.py's helper that removes the temporary file the export created itself.
+DELETE_ALLOWED = {(os.path.join(PACKAGE, "plugin.py"), "_remove_own_partial")}
+
+
 def _dangerous_os(name: str) -> bool:
     return name in DANGEROUS_OS or name.startswith(DANGEROUS_OS_PREFIXES)
 
 
-def _forbidden(tree: ast.AST) -> list:
+def _allowed_deletions(tree: ast.AST, path: str) -> set:
+    """The ``os.remove`` calls of ``tree`` inside a function DELETE_ALLOWED names for ``path`` (not nested ones)."""
+    allowed = set()
+    for function in ast.walk(tree):
+        if not (isinstance(function, ast.FunctionDef) and (path, function.name) in DELETE_ALLOWED):
+            continue
+        nested = {id(node) for inner in ast.walk(function) if inner is not function and
+                  isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) for node in ast.walk(inner)}
+        for node in ast.walk(function):
+            func = getattr(node, "func", None)
+            if (isinstance(node, ast.Call) and id(node) not in nested and isinstance(func, ast.Attribute)
+                    and func.attr == "remove" and isinstance(func.value, ast.Name) and func.value.id == "os"):
+                allowed.add(id(node))
+    return allowed
+
+
+def _forbidden(tree: ast.AST, path: str = "") -> list:
     """What in ``tree`` runs dynamic code, starts processes, deletes files or opens the network."""
+    allowed = _allowed_deletions(tree, path)
     problems = []
     for level, module, names in _imports(tree):
         if not level and module.split(".")[0] in DANGEROUS_MODULES:
@@ -135,7 +156,7 @@ def _forbidden(tree: ast.AST) -> list:
             if isinstance(func, ast.Name) and func.id in DANGEROUS_CALLS:
                 problems.append(f"{node.lineno} calls {func.id}")
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                if func.value.id == "os" and _dangerous_os(func.attr):
+                if func.value.id == "os" and _dangerous_os(func.attr) and id(node) not in allowed:
                     problems.append(f"{node.lineno} calls os.{func.attr}")
                 if func.value.id == "builtins" and func.attr in DANGEROUS_CALLS:
                     problems.append(f"{node.lineno} calls builtins.{func.attr}")
@@ -146,7 +167,7 @@ def _forbidden(tree: ast.AST) -> list:
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_network_or_telemetry(path):
-    assert _forbidden(_tree(path)) == [], _rel(path)
+    assert _forbidden(_tree(path), path) == [], _rel(path)
 
 
 def test_the_forbidden_call_check_catches_indirect_forms():
@@ -157,6 +178,20 @@ def test_the_forbidden_call_check_catches_indirect_forms():
     assert problems == ["imports os.execvp", "imports builtins.eval", "4 calls builtins.eval",
                         "5 calls os.posix_spawnp", "6 calls os.forkpty", "7 calls os.spawnvpe"]
     assert _forbidden(ast.parse("import os\nos.path.exists(p)\nos.getcwd()\n")) == []
+
+
+def test_the_deletion_check_allows_only_the_own_partial_file_helper():
+    plugin_py = os.path.join(PACKAGE, "plugin.py")
+    allowed = "import os\ndef _remove_own_partial(partial):\n    os.remove(partial)\n"
+    assert _forbidden(ast.parse(allowed), plugin_py) == []
+    assert _forbidden(ast.parse(allowed)) == ["3 calls os.remove"]  # only in plugin.py
+    assert _forbidden(ast.parse(allowed), os.path.join(PACKAGE, "bn_adapter.py")) == ["3 calls os.remove"]
+    for source, problem in (
+            ("import os\ndef _remove_own_partial(partial):\n    os.unlink(partial)\n", "3 calls os.unlink"),
+            ("import os\ndef export(path):\n    os.remove(path)\n", "3 calls os.remove"),
+            ("import os\ndef _remove_own_partial(p):\n    def later():\n        os.remove(p)\n", "4 calls os.remove"),
+            ("import os\nos.remove('x')\n", "2 calls os.remove")):
+        assert _forbidden(ast.parse(source), plugin_py) == [problem], source
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)

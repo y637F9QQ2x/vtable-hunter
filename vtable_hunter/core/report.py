@@ -18,7 +18,7 @@ from typing import Dict, Iterable, List, Sequence, Tuple
 from .model import (APPLY, BELOW, FILL, KEPT_OURS, KEPT_TYPED, KEPT_USER, SHARED, TOO_SHORT, HuntResult, TablePlan)
 
 __all__ = ["COMMENT_PREFIX", "CSV_COLUMNS", "EXPORT_FORMAT", "EXPORT_VERSION", "MAX_EXPORT_CHARS", "MAX_NAME_CHARS",
-           "MAX_ROWS", "REPORT_TRUNCATED", "comment_lines", "csv_text", "export_rows", "json_text", "markdown",
+           "MAX_ROWS", "NOTE_STATUS", "REPORT_TRUNCATED", "comment_lines", "csv_text", "export_rows", "json_text", "markdown",
            "md_escape", "merge_comment", "name_text", "plaintext", "strip_comment", "summary_lines"]
 
 COMMENT_PREFIX = "[vtable-hunter]"
@@ -33,6 +33,8 @@ EXPORT_VERSION = 1
 MAX_EXPORT_CHARS = 4096
 CSV_COLUMNS = ("address", "end", "class", "type", "slots", "confidence", "status", "existing", "section",
                "vptr_offset", "anchor", "bases", "evidence")
+#: The ``status`` of a CSV row that carries a note (a cap or a failed read) instead of a table.
+NOTE_STATUS = "note"
 #: A CSV cell starting with one of these is a formula in spreadsheet programs.
 _FORMULA_START = ("=", "+", "-", "@")
 
@@ -256,7 +258,11 @@ def _cell(value: object) -> object:
 
 
 def csv_text(result: HuntResult) -> str:
-    """Every table as one CSV row (:data:`CSV_COLUMNS`; bases and evidence joined with ``; ``)."""
+    """Every table as one CSV row (:data:`CSV_COLUMNS`; bases and evidence joined with ``; ``).
+
+    Each note follows as a row with status ``note``, its text in ``evidence``
+    and the other cells empty, so caps and failed reads are not lost.
+    """
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(CSV_COLUMNS)
@@ -265,6 +271,9 @@ def csv_text(result: HuntResult) -> str:
                                  for base, offset, evidence in plan.bases)
         row["evidence"] = "; ".join(_text(item) for item in plan.evidence)
         writer.writerow([_cell(row[column]) for column in CSV_COLUMNS])
+    for note in result.notes:
+        cells = {"status": NOTE_STATUS, "evidence": _text(note)}
+        writer.writerow([_cell(cells.get(column, "")) for column in CSV_COLUMNS])
     return buffer.getvalue()
 
 

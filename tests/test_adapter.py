@@ -289,7 +289,7 @@ def test_mlil_walk_edge_cases(monkeypatch):
     assert "more than 2 IL instructions" in notes[0]
     monkeypatch.setattr(adapter, "MAX_WALK_FUNCTIONS", 0)
     stores, _c, notes = adapter.collect_facts(view, tables, image)
-    assert stores == [] and "only the first 0" in notes[0]
+    assert stores == [] and notes[0].startswith("only 0 of ") and "(one per table first, then by address)" in notes[0]
 
 
 def test_partial_writes_forget_what_was_known():

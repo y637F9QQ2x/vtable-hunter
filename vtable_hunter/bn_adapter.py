@@ -634,8 +634,8 @@ def collect_facts(bv, tables: Sequence[Table], image: MemoryImage, *, progress: 
     if len(order) > MAX_WALK_FUNCTIONS:
         _check_cancel(cancelled)
         chosen, missed = choose_walk(order, by_table, MAX_WALK_FUNCTIONS)
-        notes.append(f"only the first {MAX_WALK_FUNCTIONS} of {len(order)} functions that reference tables were "
-                     "read for vptr stores (one function per table first)")
+        notes.append(f"only {MAX_WALK_FUNCTIONS} of {len(order)} functions that reference tables were "
+                     "read for vptr stores (one per table first, then by address)")
         if missed:
             _warn(notes, f"{len(missed)} tables have no referencing function read (cap {MAX_WALK_FUNCTIONS})")
             if unread is not None:

@@ -45,7 +45,8 @@ MAX_VBASE_WORDS = 64
 #: Most such words read for all anchors of one search together.
 MAX_VBASE_SCAN = 1 << 20
 #: The first evidence of a table none of whose referencing functions was read (the walk cap).
-UNREAD_EVIDENCE = "constructors not read (walk cap): no vptr store evidence, so the score may be too low"
+#: At most 80 characters, the length of one evidence item in a binary comment.
+UNREAD_EVIDENCE = "constructors not read (walk cap): vptr stores unknown, score may be too low"
 NO_FUNCTIONS_NOTE = ("Binary Ninja has found no functions in this view yet; run VTable Hunter after the initial "
                      "analysis finishes.")
 
@@ -280,7 +281,7 @@ class Hunter:
             confidence, evidence = score(table, by_table.get(table.address, ()), edge_tables,
                                          existing.get(table.address), primary_objects=primary_objects,
                                          ptrsize=size)
-            if table.address in unread:
+            if table.address in unread and table.address not in by_table:
                 evidence = (UNREAD_EVIDENCE,) + evidence
             scores[table.address] = (confidence, evidence)
         confirmed = set(by_table) | {t.address for t in tables if t.anchor is not None}
