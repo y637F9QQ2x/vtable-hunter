@@ -113,7 +113,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.2"
+    assert version == "1.0.3"
     from vtable_hunter import __version__
 
     assert __version__ == version
