@@ -23,7 +23,7 @@ struct class_140003a10 { struct class_140003a10::VTable* vtable; };
 
 ## Features
 
-* The search needs no RTTI: runs of code pointers in read-only and RELRO data (`.rdata`,
+* Runs of code pointers in read-only and RELRO data (`.rdata`,
   `.rodata`, `.data.rel.ro`, `__const`; writable data on request) are split into tables at
   code and data references, virtual table symbols, null and non-code slots and Itanium
   offset-to-top/typeinfo headers. Splitting at references and symbols separates two MSVC
@@ -178,10 +178,10 @@ by analysis. At the default threshold the tests require:
 | Inverted base relations | 0 | 0 |
 | Typed decoys | 0 | 0 |
 
-The current generated forests reach 100% on every percentage measure. The misses in the optimized-build
-forests are tables that undiscovered slots pull under the threshold. One such forest also
-runs end to end through the adapter, whose reading of the Medium Level IL must give the same
-plan as the ground truth.
+The current generated forests reach 100% on every percentage measure. The misses in the
+optimized-build forests are tables that undiscovered slots pull under the threshold. One such
+forest also runs end to end through the adapter, whose reading of the Medium Level IL must
+give the same plan as the ground truth.
 
 ## Limitations
 
@@ -233,8 +233,9 @@ plan as the ground truth.
   * Per function, the IL walk reads at most 100000 instructions, 256 calls and 4096 vptr
     stores; over the whole run, at most 1048576 stores and as many calls.
   * In front of `_ZTV` and `vtable for` symbols, at most 1048576 virtual base and vcall offset
-    words are read for all symbols together, and the hierarchy's cycle checks read at most
-    33554432 base entries together (past that, an edge that would need a check is dropped).
+    words are read for all symbols together.
+  * All of the hierarchy's cycle checks read at most 33554432 base entries together; past that,
+    an edge that would need a check is dropped.
   * A location that more than 64 different tables are stored to in a row is left unresolved.
   * Base offsets above 16 MiB are ignored.
 * Pointers that Binary Ninja did not relocate (for example unapplied chained fixups) match
@@ -321,10 +322,10 @@ ARM Thumb and big-endian 32-bit, PDB-style symbols, random class forests with gr
 (also with the shapes of optimized builds), and decoys (jump tables, initializer arrays,
 callback structs, strings, stray code pointers). No compiled binaries are bundled. Core line
 and branch coverage of at least 90% is enforced (`fail_under = 90` in `pyproject.toml`), and a
-seeded fuzz test runs at least 2000 mutations through every parser (also hostile symbols, code maps, region shapes, search
-ranges and type states). The default run asserts the work caps functionally (bounded
-output, counted work and cancellation checks); the CPU-time bounds per fuzz iteration and
-per test are asserted only when `VTABLE_HUNTER_PERF=1` is set.
+seeded fuzz test runs at least 2000 mutations through every parser (also hostile symbols, code
+maps, region shapes, search ranges and type states). The default run asserts the work caps
+functionally (bounded output, counted work and cancellation checks); the CPU-time bounds per
+fuzz iteration and per test are asserted only when `VTABLE_HUNTER_PERF=1` is set.
 
 Opt-in environment variables of the tests:
 
