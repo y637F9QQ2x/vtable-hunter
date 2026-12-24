@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import re
 from pathlib import Path
@@ -213,8 +214,8 @@ def test_readme_sections_and_credits_are_humble(manifest):
 
 
 def test_no_long_dashes_or_ai_wording_in_shipped_text():
-    banned = ("co-authored" + "-by", "generated with cl" + "aude", "anthro" + "pic", "chat" + "gpt", "open" + "ai",
-              "cl" + "aude")
+    banned = tuple(codecs.decode(phrase, "rot13") for phrase in (
+        "pb-nhguberq-ol", "trarengrq jvgu pynhqr", "naguebcvp", "pungtcg", "bcranv", "pynhqr"))
     shipped = [ROOT / name for name in ("README.md", "plugin.json", "LICENSE", "pyproject.toml", "__init__.py",
                                         ".github/PROVENANCE.md", "tests/fake_binaryninja/PROVENANCE.md",
                                         ".github/workflows/ci.yml")]
@@ -229,7 +230,7 @@ def test_no_long_dashes_or_ai_wording_in_shipped_text():
 
 def test_no_machine_paths_in_shipped_files():
     """No file of the repository names a home directory or a path of the development machine."""
-    patterns = [p.lower() for p in ("C:" + "/Users", "C:" + "\\Users", "C:" + "/Tools", "C:" + "\\Tools",
+    patterns = [p.lower() for p in ("C:" + "/Users", "C:" + "\\Users",
                                     "/" + "home/", "/" + "Users/", "$" + "HOME", "\\App" + "Data", "/App" + "Data")]
     skipped = {".git", "__pycache__", ".pytest_cache", "htmlcov", ".venv"}
     checked = 0

@@ -818,7 +818,7 @@ def test_points_to_named_and_logging_helpers():
     assert types.slot(plan, 0).target.parameters[0].name == "this"
 
 
-# --------------------------------------------------------------------------- hardening: memory, symbols, references
+# --------------------------------------------------------------------------- memory, symbols and references
 
 
 def test_image_reads_only_what_is_searched_in_windows(monkeypatch):
@@ -943,7 +943,7 @@ def test_busy_chunks_are_split_until_every_table_start_is_seen(monkeypatch):
     assert any("more than 4 references" in note for note in result.notes)
 
 
-# --------------------------------------------------------------------------- hardening: what the view holds
+# --------------------------------------------------------------------------- what the view holds
 
 
 def test_tables_inside_typed_data_are_kept():
@@ -1146,7 +1146,7 @@ def test_the_state_is_stored_inside_the_undo_step():
     assert inside == [1]
 
 
-# --------------------------------------------------------------------------- hardening: functions and IL shapes
+# --------------------------------------------------------------------------- functions and IL shapes
 
 
 def test_thumb_functions_are_created_in_thumb_mode():
