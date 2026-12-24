@@ -23,11 +23,10 @@ struct class_140003a10 { struct class_140003a10::VTable* vtable; };
 
 ## Features
 
-* Runs of code pointers in read-only and RELRO data (`.rdata`,
-  `.rodata`, `.data.rel.ro`, `__const`; writable data on request) are split into tables at
-  code and data references, virtual table symbols, null and non-code slots and Itanium
-  offset-to-top/typeinfo headers. Splitting at references and symbols separates two MSVC
-  tables laid out back to back.
+* Runs of code pointers in read-only and RELRO data (`.rdata`, `.rodata`, `.data.rel.ro`,
+  `__const`; writable data on request) are split into tables at code and data references,
+  virtual table symbols, null and non-code slots and Itanium offset-to-top/typeinfo headers.
+  Splitting at references and symbols separates two MSVC tables laid out back to back.
 * Tables are confirmed by vptr stores: the Medium Level IL of every function that references a
   table is read for stores of the table's address into an object (`[this + offset] = &table`),
   also through register copies, `this + offset` arithmetic and GOT or import entries in
