@@ -23,59 +23,57 @@ struct class_140003a10 { struct class_140003a10::VTable* vtable; };
 
 ## Features
 
-* **Discovery without RTTI.** Runs of code pointers in read-only and RELRO data (`.rdata`,
+* The search needs no RTTI: runs of code pointers in read-only and RELRO data (`.rdata`,
   `.rodata`, `.data.rel.ro`, `__const`; writable data on request) are split into tables at
   code and data references, virtual table symbols, null and non-code slots and Itanium
-  offset-to-top/typeinfo headers. That is what separates two MSVC tables laid out back to
-  back.
-* **Confirmation by vptr stores.** The Medium Level IL of every function that references a
-  table is read for stores of the table's address into an object (`[this + offset] =
-  &table`), also through register copies, `this + offset` arithmetic and GOT or import
-  entries in position-independent code. Constructors inlined into their callers count too:
-  a store into a local object (`var_28 = &table`, with `Base::Base(&var_28)` before it) or
-  into the result of a call such as `operator new`.
-* **Scores with evidence.** Each table gets a confidence from 0 to 100 from documented
-  weights (see [How tables are scored](#how-tables-are-scored)); the preview lists the
-  evidence of every table.
-* **Types.** A `Class::VTable` structure with one function-pointer member per slot (the slot
-  function's own type, with its first parameter typed as `Class* this` and its calling
-  convention, stack adjustment, no-return and pure flags and parameter locations kept), and a class
-  structure with typed vptr members at offset 0 and at every secondary vptr offset.
-  Anonymous classes are named `class_<address>`. A table that an earlier run typed keeps the
-  class name that run recorded for it while that run's own `Class::VTable` type is still
-  applied there unchanged; a `Class::VTable` structure with members that you or another
+  offset-to-top/typeinfo headers. Splitting at references and symbols separates two MSVC
+  tables laid out back to back.
+* Tables are confirmed by vptr stores: the Medium Level IL of every function that references a
+  table is read for stores of the table's address into an object (`[this + offset] = &table`),
+  also through register copies, `this + offset` arithmetic and GOT or import entries in
+  position-independent code. Constructors inlined into their callers count too: a store into a
+  local object (`var_28 = &table`, with `Base::Base(&var_28)` before it) or into the result of
+  a call such as `operator new`.
+* Each table gets a confidence from 0 to 100 from documented weights (see [How tables are
+  scored](#how-tables-are-scored)); the preview lists the evidence of every table.
+* The types written are a `Class::VTable` structure with one function-pointer member per slot
+  (the slot function's own type, with its first parameter typed as `Class* this` and its
+  calling convention, stack adjustment, no-return and pure flags and parameter locations kept)
+  and a class structure with typed vptr members at offset 0 and at every secondary vptr
+  offset. Anonymous classes are named `class_<address>`. A table that an earlier run typed
+  keeps the class name that run recorded for it while that run's own `Class::VTable` type is
+  still applied there unchanged; a `Class::VTable` structure with members that you or another
   analysis applied (often a base class's type on a derived table) names no class, and a class
   name that a symbol now gives to another table goes to that table. Functions created at slot
   targets in ARM binaries use the mode the slot selects (ARM or Thumb).
-* **Empty PDB types filled.** When the PDB has no vtable record, Binary Ninja's PDB import
-  types each `` Class::`vftable' `` with an empty or unresolved `Class::VTable`. Those exact
-  types are filled; the report shows how many empty `*::VTable` types there were before and
-  how many are left after.
-* **Symbols as anchors.** `??_7...6B@`, `` X::`vftable'{for `Y'} ``, `_ZTV...`, `vtable for X`
-  and `` _vtable_for_X[{for `Y'}] `` symbols give class names and exact table starts. The
+* When the PDB has no vtable record, Binary Ninja's PDB import types each
+  `` Class::`vftable' `` with an empty or unresolved `Class::VTable`. Those exact types are
+  filled; the report shows how many empty `*::VTable` types there were before and how many are
+  left after.
+* `??_7...6B@`, `` X::`vftable'{for `Y'} ``, `_ZTV...`, `vtable for X` and
+  `` _vtable_for_X[{for `Y'}] `` symbols give class names and exact table starts. The
   `{for Base}` tables of one class are one class; while no vptr store says at which offset
   such a table sits, it is typed as `Class::VTable_for_Base` without a member in the class
   structure.
-* **Hierarchy without RTTI.** Base classes come from constructor and destructor calls
-  (`Derived::Derived` calls `Base::Base(this + offset)`), and from one table overwriting
-  another in one function, oriented by pure-virtual slots or by shared slots and a longer
-  table. When calls disagree, constructors count first (a destructor that inlines its
-  base's destructor often lost its own vptr store). The hierarchy appears in the report, in
-  the table comments and in function names (default-named virtual functions become
-  `Class::vfunc_N` of the base-most class that holds them at that index).
-* **Nothing typed is replaced.** Tables whose data already has a structure with members
-  (Binary Ninja's RTTI analysis, a PDB, another plugin, your own) or a type you set are
-  kept, and so are tables that start inside such a data variable or would cover the start
-  of one. Names that are not analysis defaults are kept, and a later run keeps what an
-  earlier run typed. A class structure an earlier run defined only gains the vptr members
-  it lacks, and only while it is unchanged: once you edit it (or define your own type of
-  that name after an Undo), it is yours and is left alone.
+* Without RTTI, base classes come from constructor and destructor calls (`Derived::Derived`
+  calls `Base::Base(this + offset)`), and from one table overwriting another in one function,
+  oriented by pure-virtual slots or by shared slots and a longer table. When calls disagree,
+  constructors count first (a destructor that inlines its base's destructor often lost its own
+  vptr store). The hierarchy appears in the report, in the table comments and in function
+  names (default-named virtual functions become `Class::vfunc_N` of the base-most class that
+  holds them at that index).
+* Tables whose data already has a structure with members (Binary Ninja's RTTI analysis, a PDB,
+  another plugin, your own) or a type you set are kept, and so are tables that start inside
+  such a data variable or would cover the start of one. Names that are not analysis defaults
+  are kept, and a later run keeps what an earlier run typed. A class structure an earlier run
+  defined only gains the vptr members it lacks, and only while it is unchanged: once you edit
+  it (or define your own type of that name after an Undo), it is yours and is left alone.
 
 ## Installation
 
-Install it from the Extension Manager (**Plugins > Manage Extensions**) once it is listed
-there, or clone this repository into your Binary Ninja user plugins folder (**Plugins > Open
-Plugin Folder...**) and restart Binary Ninja:
+Install it from the Extension Manager (Plugins > Manage Extensions) once it is listed there,
+or clone this repository into your Binary Ninja user plugins folder (Plugins > Open Plugin
+Folder...) and restart Binary Ninja:
 
 ```
 git clone https://github.com/y637F9QQ2x/vtable-hunter
@@ -124,7 +122,7 @@ state is written inside the same undo step as the types.
 
 ## Settings
 
-Under **Settings > VTable Hunter**:
+The settings are under Settings > VTable Hunter:
 
 | Setting | Key | Default | Effect |
 | --- | --- | --- | --- |
@@ -162,22 +160,28 @@ Only the strongest kind of store counts, and a one-slot table with neither a sto
 symbol is capped at 30. A secondary vptr offset counts only when it is pointer-aligned and
 at most 16 MiB.
 
-The tests measure accuracy on generated class forests (200 classes each, for MSVC x64 and
-x86, Itanium x86-64 with GOT references, ARM Thumb and big-endian 32-bit, with decoys). At the
-default threshold they require at least 95% of the tables with exact boundaries, at least 98%
-of the typed tables to be real, exact boundaries for every table a constructor stores, every
-base relation that has constructor-call evidence, no inverted relation and no typed decoy;
-the current forests reach 100% on each. A second set of forests has the shapes of optimized
-builds: 40% of the leaf classes are only constructed inline (into the result of `operator
-new` or into a local), 30% of the destructors store no vptr, some abstract roots are
-`novtable` (no table at all), identical functions are folded into shared slots and 10% of the
-slot targets were not found by analysis. There the tests require at least 88% of the tables
-with exact boundaries (the misses are tables that undiscovered slots pull under the
-threshold), at least 98% of the typed tables to be real, 95% of the base relations, every
-inlined construction found, no inverted relation and no typed decoy; one such forest also
+The tests measure accuracy on generated class forests of 200 classes each, for MSVC x64 and
+x86, Itanium x86-64 with GOT references, ARM Thumb and big-endian 32-bit, with decoys. A
+second set of forests has the shapes of optimized builds: 40% of the leaf classes are only
+constructed inline (into the result of `operator new` or into a local), 30% of the
+destructors store no vptr, some abstract roots are `novtable` (they have no table),
+identical functions are folded into shared slots and 10% of the slot targets were not found
+by analysis. At the default threshold the tests require:
+
+| Measure | Generated forests | Optimized-build forests |
+| --- | --- | --- |
+| Tables with exact boundaries | at least 95% | at least 88% |
+| Typed tables that are real | at least 98% | at least 98% |
+| Tables a constructor stores, with exact boundaries | all | - |
+| Base relations found | all that have constructor-call evidence | at least 95% |
+| Inlined constructions found | - | all |
+| Inverted base relations | 0 | 0 |
+| Typed decoys | 0 | 0 |
+
+The current generated forests reach 100% on every percentage measure. The misses in the optimized-build
+forests are tables that undiscovered slots pull under the threshold. One such forest also
 runs end to end through the adapter, whose reading of the Medium Level IL must give the same
-plan as the ground truth. All of this is synthetic; on real binaries, check the preview
-before applying.
+plan as the ground truth.
 
 ## Limitations
 
@@ -215,21 +219,24 @@ before applying.
   threshold even with a constructor store, and a single slot of undiscovered code is not
   searched as a table at all. Type VTable Here, or a lower Minimum confidence, types it; the
   functions are then created.
-* The work is capped, and the report notes every cap that was hit: at most 256 MiB of the
-  binary (and at most twice the file's size plus 1 MiB) is read; 4194304 code-pointer slots
-  are kept (packed, 9 bytes each) and the candidate tables hold at most 2097152 of them
-  together; a run of more than 65536 code pointers is cut into several runs and a table keeps
-  at most 4096 slots; one ranged reference query returns at most 4096 references (a busier
-  range is split and asked again, so only a single slot with more references is cut); the IL
-  of at most 20000 functions is read (past that, each table first gets one function that
-  references it, and a table none of whose functions was read says so first in its evidence:
-  its score lacks the vptr store evidence), 100000 instructions, 256 calls and 4096 vptr stores per
-  function, 1048576 stores and as many calls in all; at most 1048576 virtual base and vcall
-  offset words in front of `_ZTV` and `vtable for` symbols are read for all symbols together;
-  the hierarchy's cycle checks read at most 33554432 base entries together (past that, an
-  edge that would need a check is dropped); a location that more than 64 different tables
-  are stored to in a row is left unresolved; secondary vptr and base offsets above 16 MiB are
-  ignored.
+* The work is capped, and the report notes every cap that was hit:
+  * At most 256 MiB of the binary, and at most twice the file's size plus 1 MiB, is read.
+  * 4194304 code-pointer slots are kept (packed, 9 bytes each), and the candidate tables hold
+    at most 2097152 of them together.
+  * A run of more than 65536 code pointers is cut into several runs, and a table keeps at most
+    4096 slots.
+  * One ranged reference query returns at most 4096 references. A busier range is split and
+    asked again, so only a single slot with more references is cut.
+  * The IL of at most 20000 functions is read. Past that, each table first gets one function
+    that references it, and a table none of whose functions was read says so first in its
+    evidence (its score then lacks the vptr store evidence).
+  * Per function, the IL walk reads at most 100000 instructions, 256 calls and 4096 vptr
+    stores; over the whole run, at most 1048576 stores and as many calls.
+  * In front of `_ZTV` and `vtable for` symbols, at most 1048576 virtual base and vcall offset
+    words are read for all symbols together, and the hierarchy's cycle checks read at most
+    33554432 base entries together (past that, an edge that would need a check is dropped).
+  * A location that more than 64 different tables are stored to in a row is left unresolved.
+  * Base offsets above 16 MiB are ignored.
 * Pointers that Binary Ninja did not relocate (for example unapplied chained fixups) match
   no function, so no table is found.
 * Accuracy is measured on synthetic layouts generated by the tests; on real binaries, check
@@ -301,7 +308,7 @@ plan back; `vtable_hunter/plugin.py` registers the commands and settings.
 
 ```
 python -m pip install pytest "coverage[toml]"
-python -m coverage run -m pytest tests/
+python -m coverage run -m pytest tests/ -v
 python -m coverage report
 ```
 
@@ -312,9 +319,9 @@ ranged references, data variables, named types, tags, metadata and undo transact
 x86, Itanium `-fno-rtti` groups for x86-64 (with GOT references and multiple inheritance),
 ARM Thumb and big-endian 32-bit, PDB-style symbols, random class forests with ground truth
 (also with the shapes of optimized builds), and decoys (jump tables, initializer arrays,
-callback structs, strings, stray code pointers). No compiled binaries are bundled. The core
-keeps more than 90% line and branch coverage, and a seeded fuzz test runs more than 2000
-mutations through every parser (also hostile symbols, code maps, region shapes, search
+callback structs, strings, stray code pointers). No compiled binaries are bundled. Core line
+and branch coverage of at least 90% is enforced (`fail_under = 90` in `pyproject.toml`), and a
+seeded fuzz test runs at least 2000 mutations through every parser (also hostile symbols, code maps, region shapes, search
 ranges and type states). The default run asserts the work caps functionally (bounded
 output, counted work and cancellation checks); the CPU-time bounds per fuzz iteration and
 per test are asserted only when `VTABLE_HUNTER_PERF=1` is set.
